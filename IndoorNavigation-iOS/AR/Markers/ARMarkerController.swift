@@ -236,16 +236,8 @@ final class ARMarkerController {
             // 거리 무관 표시. 통과 처리 X (층 전환 시 logic 의 advance 가드가 자동으로 노드 교체).
             return rawKind
 
-        case .nextTurn(let dir):
-            // uTurn 입력은 hidden (NextArrow 는 회전(좌/우) 전용).
-            if dir == .uTurn { return .hidden }
-            // 3m 이내 + 마커 등진 상태 → passed (통과 fadeOut UX).
-            if distance <= 3.0 && markerBehind { return .passed }
-            // >10m 면 hidden. PathChevron 시스템이 원거리 안내 담당.
-            if distance > 10.0 {
-                return .hidden
-            }
-            return rawKind
+        case .nextTurn:
+            return .hidden
 
         case .hidden, .passed:
             return rawKind

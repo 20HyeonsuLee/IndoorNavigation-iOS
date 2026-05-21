@@ -1,9 +1,16 @@
 import UIKit
 
+enum POISelectionMode {
+    case start
+    case destination(start: ManualRoutePoint?)
+}
+
 class POISelectionViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate {
 
     private let building: BuildingResponse
     private let userCurrentFloorId: String?
+    private let userCurrentFloorLevel: Int?
+    private let mode: POISelectionMode
 
     private let headerView = UIView()
     private let buildingNameLabel = UILabel()
@@ -25,9 +32,14 @@ class POISelectionViewController: UIViewController, UITableViewDataSource, UITab
     private var floorIdToLevel: [String: Int] = [:]
     private var floors: [FloorResponse] = []
 
-    init(building: BuildingResponse, userCurrentFloorId: String?) {
+    init(building: BuildingResponse,
+         userCurrentFloorId: String?,
+         userCurrentFloorLevel: Int? = nil,
+         mode: POISelectionMode = .destination(start: nil)) {
         self.building = building
         self.userCurrentFloorId = userCurrentFloorId
+        self.userCurrentFloorLevel = userCurrentFloorLevel
+        self.mode = mode
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -48,7 +60,7 @@ class POISelectionViewController: UIViewController, UITableViewDataSource, UITab
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "목적지 선택"
+        title = isSelectingStart ? "출발지 선택" : "목적지 선택"
         view.backgroundColor = .systemBackground
 
         setupHeader()
@@ -76,11 +88,15 @@ class POISelectionViewController: UIViewController, UITableViewDataSource, UITab
         var infoParts: [String] = []
         if let desc = building.description, !desc.isEmpty { infoParts.append(desc) }
 
-        buildingInfoLabel.text = infoParts.joined(separator: " · ")
+        if infoParts.isEmpty {
+            buildingInfoLabel.text = isSelectingStart ? "근처에 보이는 장소를 선택하세요." : "목적지를 선택하세요."
+        } else {
+            buildingInfoLabel.text = infoParts.joined(separator: " · ")
+        }
         buildingInfoLabel.font = .systemFont(ofSize: 14)
         buildingInfoLabel.textColor = .secondaryLabel
         buildingInfoLabel.numberOfLines = 2
-        buildingInfoLabel.isHidden = infoParts.isEmpty
+        buildingInfoLabel.isHidden = false
         buildingInfoLabel.translatesAutoresizingMaskIntoConstraints = false
         headerView.addSubview(buildingInfoLabel)
 
@@ -111,7 +127,7 @@ class POISelectionViewController: UIViewController, UITableViewDataSource, UITab
     }
 
     private func setupSearchBar() {
-        searchBar.placeholder = "목적지 검색 (예: 301호)"
+        searchBar.placeholder = isSelectingStart ? "출발지 검색" : "목적지 검색 (예: 301호)"
         searchBar.delegate = self
         searchBar.searchBarStyle = .minimal
         searchBar.translatesAutoresizingMaskIntoConstraints = false
@@ -125,6 +141,7 @@ class POISelectionViewController: UIViewController, UITableViewDataSource, UITab
     }
 
     private func setupVerticalPreferenceControl() {
+        verticalPreferenceControl.isHidden = isSelectingStart
         verticalPreferenceControl.selectedSegmentIndex = 0  // elevator (기본값)
         verticalPreferenceControl.translatesAutoresizingMaskIntoConstraints = false
         verticalPreferenceControl.addTarget(self, action: #selector(verticalPreferenceChanged), for: .valueChanged)
@@ -149,8 +166,10 @@ class POISelectionViewController: UIViewController, UITableViewDataSource, UITab
         tableView.keyboardDismissMode = .onDrag
         view.addSubview(tableView)
 
+        let topAnchor = isSelectingStart ? searchBar.bottomAnchor : verticalPreferenceControl.bottomAnchor
+        let topConstant: CGFloat = isSelectingStart ? 8 : 8
         NSLayoutConstraint.activate([
-            tableView.topAnchor.constraint(equalTo: verticalPreferenceControl.bottomAnchor, constant: 8),
+            tableView.topAnchor.constraint(equalTo: topAnchor, constant: topConstant),
             tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -169,7 +188,7 @@ class POISelectionViewController: UIViewController, UITableViewDataSource, UITab
     }
 
     private func setupEmptyLabel() {
-        emptyLabel.text = "등록된 목적지가 없습니다."
+        emptyLabel.text = isSelectingStart ? "등록된 출발지가 없습니다." : "등록된 목적지가 없습니다."
         emptyLabel.textColor = .secondaryLabel
         emptyLabel.font = .systemFont(ofSize: 16)
         emptyLabel.textAlignment = .center
@@ -216,8 +235,9 @@ class POISelectionViewController: UIViewController, UITableViewDataSource, UITab
 
                 switch result {
                 case .success(let pois):
-                    self.allPOIs = pois
-                    self.filteredPOIs = pois
+                    let scoped = self.scopedPOIs(pois)
+                    self.allPOIs = scoped
+                    self.filteredPOIs = scoped
                     self.tableView.isHidden = false
                     self.emptyLabel.isHidden = !pois.isEmpty
                     self.tableView.reloadData()
@@ -255,7 +275,7 @@ class POISelectionViewController: UIViewController, UITableViewDataSource, UITab
                     guard let self = self else { return }
                     switch result {
                     case .success(let pois):
-                        self.filteredPOIs = pois
+                        self.filteredPOIs = self.scopedPOIs(pois)
                     case .failure:
                         self.filteredPOIs = self.allPOIs.filter { ($0.name ?? "").localizedCaseInsensitiveContains(trimmed) }
                     }
@@ -310,9 +330,37 @@ class POISelectionViewController: UIViewController, UITableViewDataSource, UITab
 
         // floorId/displayPoint 유효성 가드
         guard poi.displayPoint?.x != nil, poi.displayPoint?.y != nil, (poi.floorId ?? "").isEmpty == false else {
-            let warn = UIAlertController(title: "안내", message: "이 목적지에는 좌표 정보가 없어 길찾기를 시작할 수 없습니다.", preferredStyle: .alert)
+            let warn = UIAlertController(title: "안내", message: "이 장소에는 좌표 정보가 없어 길찾기를 시작할 수 없습니다.", preferredStyle: .alert)
             warn.addAction(UIAlertAction(title: "확인", style: .default))
             self.present(warn, animated: true)
+            return
+        }
+
+        guard let routePoint = makeManualRoutePoint(from: poi) else {
+            let warn = UIAlertController(title: "안내", message: "이 장소에는 좌표 정보가 부족합니다.", preferredStyle: .alert)
+            warn.addAction(UIAlertAction(title: "확인", style: .default))
+            self.present(warn, animated: true)
+            return
+        }
+
+        if isSelectingStart {
+            let alert = UIAlertController(
+                title: poi.name ?? "출발지",
+                message: "이 장소 앞으로 이동한 뒤 길찾기를 시작합니다.",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "다음", style: .default) { [weak self] _ in
+                guard let self else { return }
+                let vc = POISelectionViewController(
+                    building: self.building,
+                    userCurrentFloorId: routePoint.floorId,
+                    userCurrentFloorLevel: routePoint.floorLevel,
+                    mode: .destination(start: routePoint)
+                )
+                self.navigationController?.pushViewController(vc, animated: true)
+            })
+            alert.addAction(UIAlertAction(title: "취소", style: .cancel))
+            present(alert, animated: true)
             return
         }
 
@@ -327,33 +375,56 @@ class POISelectionViewController: UIViewController, UITableViewDataSource, UITab
             arVC.buildingId = self.building.buildingId
             arVC.destinationName = poi.name ?? ""
             arVC.destinationId = poi.poiId
-            arVC.floorId = poi.floorId ?? ""
+            arVC.floorId = self.selectedStartPoint?.floorId ?? poi.floorId ?? ""
             let dp = poi.displayPoint
             arVC.goal = Coordinate(x: dp?.x ?? 0, y: dp?.y ?? 0, z: dp?.z ?? 0)
-            arVC.userCurrentFloorId = self.userCurrentFloorId
-            arVC.userCurrentFloorLevel = self.userCurrentFloorId.flatMap { self.floorIdToLevel[$0] }
+            arVC.userCurrentFloorId = self.selectedStartPoint?.floorId ?? self.userCurrentFloorId
+            arVC.userCurrentFloorLevel = self.selectedStartPoint?.floorLevel ?? self.userCurrentFloorId.flatMap { self.floorIdToLevel[$0] }
             arVC.verticalPreference = self.selectedVerticalPreference
+            arVC.manualStartPoint = self.selectedStartPoint
             arVC.modalPresentationStyle = .fullScreen
             self.present(arVC, animated: true)
         })
-        #if DEBUG
-        alert.addAction(UIAlertAction(title: "2D Mock", style: .default) { [weak self] _ in
-            guard let self = self else { return }
-            let dp = poi.displayPoint
-            let mockVC = FloorNavigationMapMockViewController(
-                buildingId: self.building.buildingId,
-                floorId: poi.floorId ?? "",
-                destinationName: poi.name ?? "",
-                goal: Coordinate(x: dp?.x ?? 0, y: dp?.y ?? 0, z: dp?.z ?? 0)
-            )
-            self.present(mockVC, animated: true)
-        })
-        #endif
         alert.addAction(UIAlertAction(title: "취소", style: .cancel))
         present(alert, animated: true)
     }
 
     // MARK: - Helpers
+
+    private var isSelectingStart: Bool {
+        if case .start = mode { return true }
+        return false
+    }
+
+    private var selectedStartPoint: ManualRoutePoint? {
+        if case .destination(let start) = mode { return start }
+        return nil
+    }
+
+    private func scopedPOIs(_ pois: [POIResponse]) -> [POIResponse] {
+        var result = pois
+        if isSelectingStart,
+           let floorId = userCurrentFloorId,
+           !floorId.isEmpty {
+            result = result.filter { $0.floorId == floorId }
+        }
+        return result
+    }
+
+    private func makeManualRoutePoint(from poi: POIResponse) -> ManualRoutePoint? {
+        guard let floorId = poi.floorId,
+              !floorId.isEmpty,
+              let x = poi.displayPoint?.x,
+              let y = poi.displayPoint?.y else { return nil }
+        return ManualRoutePoint(
+            poiId: poi.poiId,
+            name: poi.name ?? poi.label ?? "출발지",
+            floorId: floorId,
+            floorLevel: floorIdToLevel[floorId] ?? userCurrentFloorLevel,
+            routeNodeId: poi.routeNodeId,
+            coordinate: Coordinate(x: x, y: y, z: poi.displayPoint?.z ?? 0)
+        )
+    }
 
     private func sortedFloors() -> [Int] {
         let levels = filteredPOIs.compactMap { poi -> Int? in

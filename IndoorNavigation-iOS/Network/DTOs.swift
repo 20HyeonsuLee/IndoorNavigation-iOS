@@ -137,7 +137,7 @@ struct FloorMapEdge: Codable {
 // MARK: - FloorMap 부속 (destinations / connectors)
 
 /// `FloorMapResponse.destinations[]` — 층 내 도착 가능 노드(POI 등) 메타.
-/// 현재 클라는 미사용이나, JSONDecoder 가 모르는 필드를 무시하지 않도록 옵셔널로 보존.
+/// 2D 지도 POI 마커 렌더링에도 사용.
 struct FloorMapDestination: Codable {
     let id: String?
     let routeNodeId: String?
@@ -356,6 +356,15 @@ struct POIResponse: Codable {
     let displayPoint: PoiDisplayPoint?
     let needsReview: Bool
     let llmConfidence: Double?
+}
+
+struct ManualRoutePoint {
+    let poiId: String
+    let name: String
+    let floorId: String
+    let floorLevel: Int?
+    let routeNodeId: String?
+    let coordinate: Coordinate
 }
 
 struct PoiDisplayPoint: Codable {

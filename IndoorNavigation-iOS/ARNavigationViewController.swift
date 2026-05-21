@@ -17,14 +17,14 @@ private final class HUDPassthroughView: UIView {
 fileprivate enum NavCardStyle {
     static let background = UIColor(red: 0x2C/255, green: 0x4A/255, blue: 0x3A/255, alpha: 1)  // #2C4A3A
     static let cornerRadius: CGFloat = 14
-    static let iconSize: CGFloat = 36
-    static let iconGap: CGFloat = 8
-    static let paddingTop: CGFloat = 10
-    static let paddingRight: CGFloat = 16
-    static let paddingBottom: CGFloat = 10
-    static let paddingLeft: CGFloat = 12
-    static let distanceFontSize: CGFloat = 28
-    static let directionFontSize: CGFloat = 14
+    static let iconSize: CGFloat = 30
+    static let iconGap: CGFloat = 6
+    static let paddingTop: CGFloat = 8
+    static let paddingRight: CGFloat = 12
+    static let paddingBottom: CGFloat = 8
+    static let paddingLeft: CGFloat = 10
+    static let distanceFontSize: CGFloat = 24
+    static let directionFontSize: CGFloat = 12
 }
 
 private final class FloorNavigationMapView: UIView {
@@ -43,12 +43,9 @@ private final class FloorNavigationMapView: UIView {
     private var targetWorldPoint: CGPoint?
     private var displayedWorldPoint: CGPoint?
     private var userZoomScale = CGFloat(MapDesignTokens.Metric.mapZoomDefault)
+    private var userPanOffset: CGPoint = .zero
     private var currentAutoScaleLockSignature: String?
     private var lockedAutoScaleCorridorWidthMeters: CGFloat?
-
-    /// 위치 핀 거리 배지의 회전 아이콘/거리. updateNextAction 으로 외부에서 주입.
-    private var currentNavAction: NavigationActionKind = .straight
-    private var currentNavActionDistanceMeters: CGFloat?
 
     // MARK: - Heading smoothing (ADR §D)
 
@@ -259,6 +256,7 @@ private final class FloorNavigationMapView: UIView {
     }
 
     var currentZoomScale: CGFloat { userZoomScale }
+    var currentPanOffset: CGPoint { userPanOffset }
 
     func setZoomScale(_ zoomScale: CGFloat) {
         let clamped = min(max(zoomScale, CGFloat(MapDesignTokens.Metric.mapZoomMinimum)),
@@ -269,12 +267,20 @@ private final class FloorNavigationMapView: UIView {
         resumeDisplayLink()
     }
 
-    /// 위치 핀 아래 거리 배지의 회전 아이콘/거리 표기 갱신. updateNavigationStep 에서 forward 됨.
-    func updateNextAction(_ action: NavigationActionKind, distanceMeters: CGFloat?) {
-        self.currentNavAction = action
-        self.currentNavActionDistanceMeters = distanceMeters
-        staticCacheDirty = false
+    func setPanOffset(_ offset: CGPoint) {
+        guard hypot(offset.x - userPanOffset.x, offset.y - userPanOffset.y) > 0.5 else { return }
+        userPanOffset = offset
+        staticCacheDirty = true
         dynamicOverlayLayer.setNeedsDisplay()
+        resumeDisplayLink()
+    }
+
+    func resetPanOffset() {
+        guard userPanOffset != .zero else { return }
+        userPanOffset = .zero
+        staticCacheDirty = true
+        dynamicOverlayLayer.setNeedsDisplay()
+        resumeDisplayLink()
     }
 
     // MARK: - Layout
@@ -574,6 +580,25 @@ private final class FloorNavigationMapView: UIView {
                              label: node.label)
         }
 
+        if let destinations = map.destinations {
+            for destination in destinations {
+                guard let x = destination.x, let y = destination.y else { continue }
+                let pt = CGPoint(x: x, y: y)
+                if let dest = destinationWorldPoint {
+                    let dx = pt.x - dest.x
+                    let dy = pt.y - dest.y
+                    if hypot(dx, dy) < 0.2 { continue }
+                }
+                let isDup = markers.contains { existing in
+                    hypot(existing.worldPoint.x - pt.x, existing.worldPoint.y - pt.y) < 0.35
+                }
+                if isDup { continue }
+                markers.append(MapMarker(kind: markerKind(for: destination),
+                                         worldPoint: pt,
+                                         label: destination.name ?? destination.label))
+            }
+        }
+
         // 폴백 — 서버가 stairs/elevator/escalator 를 nodes[] 에 두지 않고 connectors[] 에만 두는 응답 형태 대비.
         // 기존 nodes 마커와 0.5m 이내 중복은 dedupe, destinationPin 과 0.2m 이내도 제외 (기존 패턴 보존).
         if let connectors = map.connectors {
@@ -635,6 +660,15 @@ private final class FloorNavigationMapView: UIView {
             return .stairs
         }
         return nil
+    }
+
+    private func markerKind(for destination: FloorMapDestination) -> MapMarkerKind {
+        switch destination.category?.lowercased() {
+        case "elevator": return .elevator
+        case "stairs", "stair": return .stairs
+        case "escalator": return .escalator
+        default: return .poi
+        }
     }
 
     private func drawMarkerPin(context: CGContext,
@@ -777,10 +811,6 @@ private final class FloorNavigationMapView: UIView {
         } else {
             drawPositionDot(context: context, point: point)
         }
-        let distForBadge: CGFloat? = currentNavActionDistanceMeters ?? remainingDistanceMetersForCurrentPoint(currentWorldPoint)
-        if let dist = distForBadge {
-            drawRemainingDistanceBadge(context: context, point: point, action: currentNavAction, distance: dist)
-        }
     }
 
     private func drawPositionDot(context: CGContext, point: CGPoint) {
@@ -831,68 +861,6 @@ private final class FloorNavigationMapView: UIView {
         path.fill()
 
         context.restoreGState()
-    }
-
-    /// 위치 핀 바로 아래 nav-card 스타일 배지. 좌측 회전 아이콘 + 우측 큰 흰색 거리.
-    private func drawRemainingDistanceBadge(context: CGContext,
-                                            point: CGPoint,
-                                            action: NavigationActionKind,
-                                            distance: CGFloat) {
-        let meters = max(0, Int(distance.rounded()))
-        let label = "\(meters)m"
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: 11.5, weight: .bold),
-            .foregroundColor: MapDesignTokens.Text.primary
-        ]
-        let textSize = (label as NSString).size(withAttributes: attributes)
-        let iconSize: CGFloat = 14
-        let iconGap: CGFloat = 4
-        let horizontalPadding: CGFloat = 10
-        let contentWidth = iconSize + iconGap + textSize.width
-        let badgeSize = CGSize(width: max(52, contentWidth + horizontalPadding * 2), height: 24)
-        let markerDiameter = MapDesignTokens.Metric.positionPuckDiameter
-        var originY = point.y + markerDiameter / 2 + 5
-        if originY + badgeSize.height > bounds.maxY - 8 {
-            originY = point.y - markerDiameter / 2 - badgeSize.height - 5
-        }
-        let rect = CGRect(x: point.x - badgeSize.width / 2,
-                          y: originY,
-                          width: badgeSize.width,
-                          height: badgeSize.height)
-
-        context.saveGState()
-        context.setShadow(offset: CGSize(width: 0, height: 2), blur: 5, color: MapDesignTokens.Shadow.marker.cgColor)
-        MapDesignTokens.Surface.controlFill.setFill()
-        let path = UIBezierPath(roundedRect: rect, cornerRadius: rect.height / 2)
-        path.fill()
-        MapDesignTokens.Stroke.labelBorder.setStroke()
-        path.lineWidth = 1
-        path.stroke()
-        context.restoreGState()
-
-        let contentOriginX = rect.midX - contentWidth / 2
-        let iconRect = CGRect(x: contentOriginX,
-                              y: rect.midY - iconSize / 2,
-                              width: iconSize,
-                              height: iconSize)
-        if let iconImage = UIImage(named: navActionImageName(action)) {
-            iconImage.withTintColor(MapDesignTokens.Text.primary, renderingMode: .alwaysOriginal).draw(in: iconRect)
-        }
-
-        let textRect = CGRect(x: iconRect.maxX + iconGap,
-                              y: rect.midY - textSize.height / 2,
-                              width: textSize.width,
-                              height: textSize.height)
-        (label as NSString).draw(in: textRect, withAttributes: attributes)
-    }
-
-    /// NavigationActionKind → 회전 아이콘 asset 이름. nav 카드 actionImage 와 동일 매핑.
-    private func navActionImageName(_ action: NavigationActionKind) -> String {
-        switch action {
-        case .turnLeft: return "arrowTurnDownLeft"
-        case .turnRight: return "arrowTurnDownRight"
-        default: return "arrowUpThick"
-        }
     }
 
     // MARK: - Transform helpers
@@ -1056,13 +1024,6 @@ private final class FloorNavigationMapView: UIView {
         FloorNavigationMapMath.routeBearingDegrees(routePoints: currentRouteWorldPoints(), currentPoint: currentWorldPoint)
     }
 
-    private func remainingDistanceMetersForCurrentPoint(_ currentWorldPoint: CGPoint) -> CGFloat? {
-        FloorNavigationMapMath.remainingDistanceOnRoute(
-            routePoints: currentRouteWorldPoints(),
-            currentPoint: currentWorldPoint
-        )
-    }
-
     private func currentRouteWorldPoints() -> [CGPoint] {
         let floorRoutePoints: [CGPoint]
         if let floorLevel = floorMap?.floorLevel {
@@ -1106,11 +1067,12 @@ private final class FloorNavigationMapView: UIView {
             x: rect.minX + (rect.width - drawnWidth) / 2,
             y: rect.minY + (rect.height - drawnHeight) / 2
         )
+        let pan = userPanOffset
 
         return { world in
             CGPoint(
-                x: origin.x + CGFloat(world.x - bounds.minX) * scale,
-                y: origin.y + CGFloat(bounds.maxY - world.y) * scale
+                x: origin.x + CGFloat(world.x - bounds.minX) * scale + pan.x,
+                y: origin.y + CGFloat(bounds.maxY - world.y) * scale + pan.y
             )
         }
     }
@@ -1124,6 +1086,7 @@ private final class FloorNavigationMapView: UIView {
         let bearingRadians = CGFloat(bearingDegrees) * .pi / 180
         let forward = CGPoint(x: cos(bearingRadians), y: sin(bearingRadians))
         let right = CGPoint(x: sin(bearingRadians), y: -cos(bearingRadians))
+        let pan = userPanOffset
 
         return { world in
             let dx = world.x - currentWorldPoint.x
@@ -1131,8 +1094,8 @@ private final class FloorNavigationMapView: UIView {
             let screenX = dx * right.x + dy * right.y
             let screenY = -(dx * forward.x + dy * forward.y)
             return CGPoint(
-                x: anchor.x + screenX * scale,
-                y: anchor.y + screenY * scale
+                x: anchor.x + screenX * scale + pan.x,
+                y: anchor.y + screenY * scale + pan.y
             )
         }
     }
@@ -1658,13 +1621,14 @@ final class FloorNavigationMapMockViewController: UIViewController {
 }
 #endif
 
-class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSessionDelegate {
+class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSessionDelegate, UIGestureRecognizerDelegate {
 
     var buildingId: String = ""
     var floorId: String = ""
     var destinationName: String = ""
     var destinationId: String = ""
     var goal: Coordinate = Coordinate(x: 0, y: 0, z: 0)
+    var manualStartPoint: ManualRoutePoint?
     var userCurrentFloorId: String? = nil
     var userCurrentFloorLevel: Int? = nil
     /// POI 선택 화면에서 받은 수직 이동 수단 우선순위. pathfinding 요청에 그대로 전달.
@@ -1673,6 +1637,8 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
     var sceneView: ARSCNView!
     var locateButton: UIButton!
     var closeButton: UIButton!
+    private var routeResetControlView: UIView!
+    private var routeResetButton: UIButton!
     var scanningOverlayView: UIView!
     var captureSpinner: UIActivityIndicatorView!
     var captureStatusLabel: UILabel!
@@ -1728,9 +1694,17 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
     private var isFloorNavigationExpanded = false
     /// 핀치 줌 시작 시점의 베이스 줌 — `.began` 에서 캐시, `.changed` 에서 scale 누적.
     private var floorNavigationZoomBase: CGFloat = CGFloat(MapDesignTokens.Metric.mapZoomDefault)
+    private var floorNavigationPanBase: CGPoint = .zero
+    private var floorNavigationCollapseButton: UIButton!
+    private var manualDirectionAimView: UIView!
+    private var isManualDirectionHintVisible = false
 
     // Phase 6: 재측정 버튼 라벨 상태 추적 — 첫 측위 성공 전엔 "주변 스캔", 이후 "재측정".
     private var hasLocalizedSuccessfully = false
+    private var locateButtonBottomConstraint: NSLayoutConstraint!
+    private var locateButtonCenterXConstraint: NSLayoutConstraint!
+    private var locateButtonMapTopConstraint: NSLayoutConstraint?
+    private var locateButtonMapLeadingConstraint: NSLayoutConstraint?
 
     var routeCalculatingView: UIView!
     var routeCalculatingLabel: UILabel!
@@ -1766,6 +1740,7 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
             destinationName: destinationName,
             destinationId: destinationId,
             goal: goal,
+            manualStartPoint: manualStartPoint,
             userCurrentFloorId: userCurrentFloorId,
             userCurrentFloorLevel: userCurrentFloorLevel,
             verticalPreference: verticalPreference
@@ -1783,8 +1758,10 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
         setupHudContainer()
         setupRemainingCapsule()
         setupFloorNavigationMap()   // navCard 의 부모(floorNavigationContainerView) 먼저 생성
+        setupManualDirectionAim()
         setupNavCard()
         setupCloseButton()
+        setupRouteResetControl()
         setupRouteCalculatingView()
         setupFloorTransitionOverlay()
         // Phase 8: setupHeadingOverlay() / setupTurnCard() 호출 제거 — keyframe 단계 추적 모델
@@ -1810,13 +1787,16 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
         hudContainerView.bringSubviewToFront(floorNavigationContainerView)
         self.view.bringSubviewToFront(navCardView)
         self.view.bringSubviewToFront(navCardSubView)
+        self.view.bringSubviewToFront(routeResetControlView)
         self.view.bringSubviewToFront(closeButton)
         self.view.bringSubviewToFront(locateButton)
+        self.view.bringSubviewToFront(manualDirectionAimView)
 
         // AR 마커 시스템 부모 노드 등록 — Logic 이 updateMarkers 발신 시 controller 가 직접 노드 추가.
         markerController.attach(to: sceneView.scene.rootNode)
         // PathChevron 시스템 부모 노드 등록 — Logic 이 drawPathFromSteps 시 chevron 노드를 직접 추가.
         logic.attachChevronParent(sceneView.scene.rootNode)
+        logic.prepareInitialManualFlowIfNeeded()
     }
 
     /// 화면 더블탭 시 측위 재시작 — 무한 테스트용. logic.startLocalizationFlow() 가 idempotent.
@@ -1926,7 +1906,7 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
         NSLayoutConstraint.activate([
             card.topAnchor.constraint(equalTo: safeArea.topAnchor, constant: 12),
             card.leadingAnchor.constraint(equalTo: safeArea.leadingAnchor, constant: 16),
-            card.widthAnchor.constraint(greaterThanOrEqualToConstant: 140),
+            card.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
 
             iconView.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: NavCardStyle.paddingLeft),
             iconView.centerYAnchor.constraint(equalTo: card.centerYAnchor),
@@ -2039,6 +2019,60 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
         dismiss(animated: true)
     }
 
+    private func setupRouteResetControl() {
+        routeResetControlView = UIView()
+        routeResetControlView.translatesAutoresizingMaskIntoConstraints = false
+        routeResetControlView.backgroundColor = UIColor(white: 0.0, alpha: 0.38)
+        routeResetControlView.layer.cornerRadius = 22
+        routeResetControlView.layer.masksToBounds = true
+        view.addSubview(routeResetControlView)
+
+        routeResetButton = UIButton(type: .system)
+        let config = UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold)
+        routeResetButton.setImage(UIImage(systemName: "arrow.counterclockwise", withConfiguration: config), for: .normal)
+        routeResetButton.tintColor = .white
+        routeResetButton.backgroundColor = UIColor.white.withAlphaComponent(0.16)
+        routeResetButton.layer.cornerRadius = 18
+        routeResetButton.layer.masksToBounds = true
+        routeResetButton.accessibilityLabel = "경로 다시 조정"
+        routeResetButton.translatesAutoresizingMaskIntoConstraints = false
+        routeResetButton.addTarget(self, action: #selector(onRouteResetButtonTapped), for: .touchUpInside)
+        routeResetControlView.addSubview(routeResetButton)
+
+        let safeArea = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            routeResetControlView.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -8),
+            routeResetControlView.topAnchor.constraint(equalTo: closeButton.topAnchor),
+            routeResetControlView.widthAnchor.constraint(equalToConstant: 44),
+            routeResetControlView.heightAnchor.constraint(equalToConstant: 44),
+            routeResetControlView.leadingAnchor.constraint(greaterThanOrEqualTo: safeArea.leadingAnchor, constant: 12),
+
+            routeResetButton.centerXAnchor.constraint(equalTo: routeResetControlView.centerXAnchor),
+            routeResetButton.centerYAnchor.constraint(equalTo: routeResetControlView.centerYAnchor),
+            routeResetButton.widthAnchor.constraint(equalToConstant: 36),
+            routeResetButton.heightAnchor.constraint(equalToConstant: 36),
+        ])
+    }
+
+    @objc private func onRouteResetButtonTapped() {
+        let presenter = presentingViewController
+        dismiss(animated: true) {
+            if let nav = presenter as? UINavigationController {
+                Self.popToFloorSelection(in: nav)
+            } else if let nav = presenter?.navigationController {
+                Self.popToFloorSelection(in: nav)
+            }
+        }
+    }
+
+    private static func popToFloorSelection(in navigationController: UINavigationController) {
+        if let floorSelection = navigationController.viewControllers.first(where: { $0 is FloorSelectionViewController }) {
+            navigationController.popToViewController(floorSelection, animated: true)
+        } else {
+            navigationController.popToRootViewController(animated: true)
+        }
+    }
+
     private func setupRelocalizeButton() {
         // Phase 6: 하단 중앙 캡슐 (52pt 높이, blur, viewfinder + "재측정")
         // 인스턴스는 기존 locateButton 그대로 재사용.
@@ -2076,9 +2110,11 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
         self.view.addSubview(locateButton)
 
         let safeArea = self.view.safeAreaLayoutGuide
+        locateButtonBottomConstraint = locateButton.bottomAnchor.constraint(equalTo: safeArea.bottomAnchor, constant: -16)
+        locateButtonCenterXConstraint = locateButton.centerXAnchor.constraint(equalTo: safeArea.centerXAnchor)
         NSLayoutConstraint.activate([
-            locateButton.bottomAnchor.constraint(equalTo: safeArea.bottomAnchor, constant: -16),
-            locateButton.centerXAnchor.constraint(equalTo: safeArea.centerXAnchor),
+            locateButtonBottomConstraint,
+            locateButtonCenterXConstraint,
             locateButton.heightAnchor.constraint(equalToConstant: 52),
 
             blur.topAnchor.constraint(equalTo: locateButton.topAnchor),
@@ -2592,83 +2628,51 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
         // 위/아래 swipe 제스처 — collapsed ↔ expanded 토글. expand 버튼 폐기 후 도입.
         let swipeUp = UISwipeGestureRecognizer(target: self, action: #selector(onFloorNavigationSwipeUp))
         swipeUp.direction = .up
+        swipeUp.delegate = self
         container.addGestureRecognizer(swipeUp)
-
-        let swipeDown = UISwipeGestureRecognizer(target: self, action: #selector(onFloorNavigationSwipeDown))
-        swipeDown.direction = .down
-        container.addGestureRecognizer(swipeDown)
 
         // 핀치 줌 — zoom slider 폐기 후 도입. floorNavigationMapView 가 isUserInteractionEnabled=false 이므로
         // container 에 부착.
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(onFloorNavigationPinch(_:)))
+        pinch.delegate = self
         container.addGestureRecognizer(pinch)
 
-        // +/- 줌 컨트롤 — 우하단 흰 알약. 핀치와 동일한 setZoomScale 호출. 미니맵 자식이라 expanded 모드에서도 함께 이동.
-        let zoomControls = UIView()
-        zoomControls.backgroundColor = MapDesignTokens.Surface.controlFill
-        zoomControls.layer.cornerRadius = 14
-        zoomControls.layer.masksToBounds = false
-        zoomControls.layer.borderWidth = 1
-        zoomControls.layer.borderColor = MapDesignTokens.Stroke.labelBorder.cgColor
-        zoomControls.layer.shadowColor = UIColor.black.cgColor
-        zoomControls.layer.shadowOpacity = 0.12
-        zoomControls.layer.shadowRadius = 8
-        zoomControls.layer.shadowOffset = CGSize(width: 0, height: 3)
-        zoomControls.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(zoomControls)
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(onFloorNavigationPan(_:)))
+        pan.delegate = self
+        container.addGestureRecognizer(pan)
 
-        let plusButton = UIButton(type: .system)
-        plusButton.setImage(UIImage(named: "plusThick")?.withRenderingMode(.alwaysTemplate), for: .normal)
-        plusButton.tintColor = MapDesignTokens.Text.primary
-        plusButton.imageView?.contentMode = .scaleAspectFit
-        plusButton.translatesAutoresizingMaskIntoConstraints = false
-        plusButton.addTarget(self, action: #selector(onFloorNavigationZoomIn), for: .touchUpInside)
-        zoomControls.addSubview(plusButton)
-
-        let zoomSeparator = UIView()
-        zoomSeparator.backgroundColor = MapDesignTokens.Stroke.labelBorder
-        zoomSeparator.translatesAutoresizingMaskIntoConstraints = false
-        zoomControls.addSubview(zoomSeparator)
-
-        let minusButton = UIButton(type: .system)
-        minusButton.setImage(UIImage(named: "minusThick")?.withRenderingMode(.alwaysTemplate), for: .normal)
-        minusButton.tintColor = MapDesignTokens.Text.primary
-        minusButton.imageView?.contentMode = .scaleAspectFit
-        minusButton.translatesAutoresizingMaskIntoConstraints = false
-        minusButton.addTarget(self, action: #selector(onFloorNavigationZoomOut), for: .touchUpInside)
-        zoomControls.addSubview(minusButton)
+        let collapseButton = UIButton(type: .system)
+        let collapseConfig = UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
+        collapseButton.setImage(UIImage(systemName: "chevron.down", withConfiguration: collapseConfig), for: .normal)
+        collapseButton.tintColor = MapDesignTokens.Text.primary
+        collapseButton.backgroundColor = MapDesignTokens.Surface.controlFill
+        collapseButton.layer.cornerRadius = 22
+        collapseButton.layer.masksToBounds = false
+        collapseButton.layer.borderWidth = 1
+        collapseButton.layer.borderColor = MapDesignTokens.Stroke.labelBorder.cgColor
+        collapseButton.layer.shadowColor = UIColor.black.cgColor
+        collapseButton.layer.shadowOpacity = 0.12
+        collapseButton.layer.shadowRadius = 8
+        collapseButton.layer.shadowOffset = CGSize(width: 0, height: 3)
+        collapseButton.alpha = 0
+        collapseButton.isUserInteractionEnabled = false
+        collapseButton.accessibilityLabel = "지도 접기"
+        collapseButton.translatesAutoresizingMaskIntoConstraints = false
+        collapseButton.addTarget(self, action: #selector(onFloorNavigationCollapseTapped), for: .touchUpInside)
+        container.addSubview(collapseButton)
+        floorNavigationCollapseButton = collapseButton
 
         NSLayoutConstraint.activate([
-            zoomControls.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
-            zoomControls.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -16),
-            zoomControls.widthAnchor.constraint(equalToConstant: 44),
-
-            plusButton.topAnchor.constraint(equalTo: zoomControls.topAnchor),
-            plusButton.leadingAnchor.constraint(equalTo: zoomControls.leadingAnchor),
-            plusButton.trailingAnchor.constraint(equalTo: zoomControls.trailingAnchor),
-            plusButton.heightAnchor.constraint(equalToConstant: 44),
-
-            zoomSeparator.topAnchor.constraint(equalTo: plusButton.bottomAnchor),
-            zoomSeparator.leadingAnchor.constraint(equalTo: zoomControls.leadingAnchor, constant: 8),
-            zoomSeparator.trailingAnchor.constraint(equalTo: zoomControls.trailingAnchor, constant: -8),
-            zoomSeparator.heightAnchor.constraint(equalToConstant: 1),
-
-            minusButton.topAnchor.constraint(equalTo: zoomSeparator.bottomAnchor),
-            minusButton.leadingAnchor.constraint(equalTo: zoomControls.leadingAnchor),
-            minusButton.trailingAnchor.constraint(equalTo: zoomControls.trailingAnchor),
-            minusButton.heightAnchor.constraint(equalToConstant: 44),
-            minusButton.bottomAnchor.constraint(equalTo: zoomControls.bottomAnchor),
+            collapseButton.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            collapseButton.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -16),
+            collapseButton.widthAnchor.constraint(equalToConstant: 44),
+            collapseButton.heightAnchor.constraint(equalToConstant: 44),
         ])
     }
 
     @objc private func onFloorNavigationSwipeUp() {
         guard !isFloorNavigationExpanded else { return }
         setFloorNavigationExpanded(true, animated: true)
-    }
-
-    @objc private func onFloorNavigationSwipeDown() {
-        guard isFloorNavigationExpanded else { return }
-        setFloorNavigationExpanded(false, animated: true)
     }
 
     @objc private func onFloorNavigationPinch(_ gesture: UIPinchGestureRecognizer) {
@@ -2682,14 +2686,65 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
         }
     }
 
-    @objc private func onFloorNavigationZoomIn() {
-        let next = floorNavigationMapView.currentZoomScale * 1.3
-        floorNavigationMapView.setZoomScale(next)
+    @objc private func onFloorNavigationPan(_ gesture: UIPanGestureRecognizer) {
+        guard isFloorNavigationExpanded else { return }
+        switch gesture.state {
+        case .began:
+            floorNavigationPanBase = floorNavigationMapView.currentPanOffset
+        case .changed, .ended, .cancelled:
+            let translation = gesture.translation(in: floorNavigationContainerView)
+            floorNavigationMapView.setPanOffset(CGPoint(
+                x: floorNavigationPanBase.x + translation.x,
+                y: floorNavigationPanBase.y + translation.y
+            ))
+        default:
+            break
+        }
     }
 
-    @objc private func onFloorNavigationZoomOut() {
-        let next = floorNavigationMapView.currentZoomScale / 1.3
-        floorNavigationMapView.setZoomScale(next)
+    @objc private func onFloorNavigationCollapseTapped() {
+        guard isFloorNavigationExpanded else { return }
+        setFloorNavigationExpanded(false, animated: true)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        return true
+    }
+
+    private func setLocateButtonOnMapTopLeft(_ enabled: Bool) {
+        if locateButtonMapTopConstraint == nil {
+            locateButtonMapTopConstraint = locateButton.bottomAnchor.constraint(
+                equalTo: floorNavigationContainerView.topAnchor,
+                constant: -12
+            )
+            locateButtonMapLeadingConstraint = locateButton.leadingAnchor.constraint(
+                equalTo: floorNavigationContainerView.leadingAnchor,
+                constant: 16
+            )
+        }
+
+        if enabled {
+            locateButtonBottomConstraint.isActive = false
+            locateButtonCenterXConstraint.isActive = false
+            locateButtonMapTopConstraint?.isActive = true
+            locateButtonMapLeadingConstraint?.isActive = true
+            locateButton.isHidden = false
+            locateButton.alpha = 1
+            locateButton.isUserInteractionEnabled = true
+            view.bringSubviewToFront(locateButton)
+        } else {
+            locateButtonMapTopConstraint?.isActive = false
+            locateButtonMapLeadingConstraint?.isActive = false
+            locateButtonBottomConstraint.isActive = true
+            locateButtonCenterXConstraint.isActive = true
+        }
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
     }
 
     private func setFloorNavigationExpanded(_ expanded: Bool, animated: Bool) {
@@ -2699,14 +2754,14 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
         floorNavigationCollapsedHeightConstraint.isActive = !expanded
         floorNavigationExpandedHeightConstraint.isActive = expanded
         floorNavigationContainerView.layer.cornerRadius = expanded ? 0 : MapDesignTokens.Metric.containerTopCornerRadius
+        floorNavigationCollapseButton.alpha = expanded ? 1 : 0
+        floorNavigationCollapseButton.isUserInteractionEnabled = expanded
+        if !expanded {
+            floorNavigationMapView.resetPanOffset()
+        }
 
         setARSceneRenderingPausedForFloorMap(expanded)
         setNonMapHUDHiddenForExpandedMap(expanded)
-
-        if expanded {
-            self.view.bringSubviewToFront(navCardView)
-            self.view.bringSubviewToFront(navCardSubView)
-        }
 
         let updates = { self.view.layoutIfNeeded() }
         if animated {
@@ -2722,23 +2777,108 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
     }
 
     private func setNonMapHUDHiddenForExpandedMap(_ hidden: Bool) {
-        // Phase 6 후속: nav 카드는 expanded 모드에서도 노출 유지 — fade 대상에서 제외.
         let views: [UIView?] = [
+            navCardView,
+            navCardSubView,
             remainingCapsuleView,
+            routeResetControlView,
+            closeButton,
             locateButton,
             routeCalculatingView,
-            closeButton
+            manualDirectionAimView
         ]
         UIView.animate(withDuration: hidden ? 0.18 : 0.2) {
-            views.compactMap { $0 }.forEach { view in
-                view.alpha = hidden ? 0 : 1
-                view.isUserInteractionEnabled = !hidden
+            if hidden {
+                views.compactMap { $0 }.forEach { view in
+                    view.alpha = 0
+                    view.isUserInteractionEnabled = false
+                }
+            } else {
+                self.manualDirectionAimView.isHidden = !self.isManualDirectionHintVisible
+                self.navCardView.alpha = self.isManualDirectionHintVisible ? 0 : 1
+                self.navCardSubView.alpha = self.isManualDirectionHintVisible ? 0 : 1
+                self.remainingCapsuleView.alpha = self.isManualDirectionHintVisible ? 0 : 1
+                self.routeResetControlView.alpha = 1
+                self.closeButton.alpha = 1
+                self.locateButton.alpha = self.locateButton.isHidden ? 0 : 1
+                self.routeCalculatingView.alpha = self.routeCalculatingView.isHidden ? 0 : 1
+                self.manualDirectionAimView.alpha = self.isManualDirectionHintVisible ? 1 : 0
+
+                self.navCardView.isUserInteractionEnabled = !self.isManualDirectionHintVisible
+                self.navCardSubView.isUserInteractionEnabled = !self.isManualDirectionHintVisible
+                self.remainingCapsuleView.isUserInteractionEnabled = !self.isManualDirectionHintVisible
+                self.routeResetControlView.isUserInteractionEnabled = true
+                self.closeButton.isUserInteractionEnabled = true
+                self.locateButton.isUserInteractionEnabled = !self.locateButton.isHidden
+                self.routeCalculatingView.isUserInteractionEnabled = false
+                self.manualDirectionAimView.isUserInteractionEnabled = false
             }
         }
     }
 
     private func setARSceneRenderingPausedForFloorMap(_ paused: Bool) {
         sceneView.scene.rootNode.isHidden = paused
+    }
+
+    private func setupManualDirectionAim() {
+        let container = UIView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.isHidden = true
+        container.alpha = 0
+        container.isUserInteractionEnabled = false
+        view.addSubview(container)
+        manualDirectionAimView = container
+
+        let ring = UIView()
+        ring.translatesAutoresizingMaskIntoConstraints = false
+        ring.layer.cornerRadius = 28
+        ring.layer.borderWidth = 2
+        ring.layer.borderColor = UIColor.white.cgColor
+        ring.backgroundColor = UIColor.clear
+        container.addSubview(ring)
+
+        let hLine = UIView()
+        hLine.translatesAutoresizingMaskIntoConstraints = false
+        hLine.backgroundColor = .white
+        container.addSubview(hLine)
+
+        let vLine = UIView()
+        vLine.translatesAutoresizingMaskIntoConstraints = false
+        vLine.backgroundColor = .white
+        container.addSubview(vLine)
+
+        let dot = UIView()
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        dot.layer.cornerRadius = 3
+        dot.backgroundColor = .systemYellow
+        container.addSubview(dot)
+
+        NSLayoutConstraint.activate([
+            container.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            container.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            container.widthAnchor.constraint(equalToConstant: 120),
+            container.heightAnchor.constraint(equalToConstant: 84),
+
+            ring.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            ring.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            ring.widthAnchor.constraint(equalToConstant: 56),
+            ring.heightAnchor.constraint(equalToConstant: 56),
+
+            hLine.centerXAnchor.constraint(equalTo: ring.centerXAnchor),
+            hLine.centerYAnchor.constraint(equalTo: ring.centerYAnchor),
+            hLine.widthAnchor.constraint(equalToConstant: 84),
+            hLine.heightAnchor.constraint(equalToConstant: 2),
+
+            vLine.centerXAnchor.constraint(equalTo: ring.centerXAnchor),
+            vLine.centerYAnchor.constraint(equalTo: ring.centerYAnchor),
+            vLine.widthAnchor.constraint(equalToConstant: 2),
+            vLine.heightAnchor.constraint(equalToConstant: 84),
+
+            dot.centerXAnchor.constraint(equalTo: ring.centerXAnchor),
+            dot.centerYAnchor.constraint(equalTo: ring.centerYAnchor),
+            dot.widthAnchor.constraint(equalToConstant: 6),
+            dot.heightAnchor.constraint(equalToConstant: 6),
+        ])
     }
 
     private func setupRouteCalculatingView() {
@@ -2759,6 +2899,7 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
         routeCalculatingLabel.textColor = .darkText
         routeCalculatingLabel.font = .systemFont(ofSize: 16, weight: .medium)
         routeCalculatingLabel.textAlignment = .center
+        routeCalculatingLabel.numberOfLines = 0
         routeCalculatingLabel.translatesAutoresizingMaskIntoConstraints = false
         routeCalculatingView.addSubview(routeCalculatingLabel)
 
@@ -2766,6 +2907,8 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
 
         NSLayoutConstraint.activate([
             routeCalculatingView.centerXAnchor.constraint(equalTo: self.view.centerXAnchor),
+            routeCalculatingView.leadingAnchor.constraint(greaterThanOrEqualTo: safeArea.leadingAnchor, constant: 20),
+            routeCalculatingView.trailingAnchor.constraint(lessThanOrEqualTo: safeArea.trailingAnchor, constant: -20),
             routeCalculatingView.bottomAnchor.constraint(equalTo: safeArea.bottomAnchor, constant: -100),
 
             routeCalculatingLabel.leadingAnchor.constraint(equalTo: routeCalculatingView.leadingAnchor, constant: 20),
@@ -2780,7 +2923,7 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
 
         // 도착 UI(arrivalBadge) 와 동일한 패턴 — 검정 dim + 중앙 흰 pill + 그 아래 파란 capsule 버튼.
         floorTransitionOverlayView = UIView(frame: bounds)
-        floorTransitionOverlayView.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        floorTransitionOverlayView.backgroundColor = UIColor.black.withAlphaComponent(0.82)
         floorTransitionOverlayView.isHidden = true
         floorTransitionOverlayView.isUserInteractionEnabled = true
         floorTransitionOverlayView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -2810,6 +2953,8 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
         floorTransitionLabel.text = "도착층으로 이동"
         floorTransitionLabel.textColor = .darkText
         floorTransitionLabel.font = .systemFont(ofSize: 16, weight: .semibold)
+        floorTransitionLabel.numberOfLines = 2
+        floorTransitionLabel.textAlignment = .left
         floorTransitionLabel.translatesAutoresizingMaskIntoConstraints = false
         floorTransitionLabel.setContentHuggingPriority(.required, for: .horizontal)
         floorTransitionLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -2838,7 +2983,7 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
             // pill 중앙, 가로 폭은 자식(iconView + label) intrinsic + 좌우 inset 으로 결정
             pill.centerXAnchor.constraint(equalTo: floorTransitionOverlayView.centerXAnchor),
             pill.centerYAnchor.constraint(equalTo: floorTransitionOverlayView.centerYAnchor),
-            pill.heightAnchor.constraint(equalToConstant: 44),
+            pill.heightAnchor.constraint(greaterThanOrEqualToConstant: 56),
             pill.leadingAnchor.constraint(equalTo: iconView.leadingAnchor, constant: -16),
             pill.trailingAnchor.constraint(equalTo: floorTransitionLabel.trailingAnchor, constant: 20),
 
@@ -2847,7 +2992,8 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
             iconView.heightAnchor.constraint(equalToConstant: 22),
 
             floorTransitionLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
-            floorTransitionLabel.centerYAnchor.constraint(equalTo: pill.centerYAnchor),
+            floorTransitionLabel.topAnchor.constraint(equalTo: pill.topAnchor, constant: 8),
+            floorTransitionLabel.bottomAnchor.constraint(equalTo: pill.bottomAnchor, constant: -8),
 
             // 이동 완료 버튼 — pill 아래 16pt 간격
             floorTransitionRestartButton.centerXAnchor.constraint(equalTo: floorTransitionOverlayView.centerXAnchor),
@@ -3042,9 +3188,6 @@ extension ARNavigationViewController: ARNavigationLogicDelegate {
             self.navCardSubNameLabel.text = vm.destinationName
             let totalIntSub = max(0, Int(vm.remainingTotalMeters.rounded()))
             self.navCardSubDistanceLabel.text = "\(totalIntSub)m"
-
-            // 미니맵 위 거리 배지 — 회전 아이콘 + 다음 액션까지 거리 forward
-            self.floorNavigationMapView.updateNextAction(vm.action, distanceMeters: CGFloat(vm.distanceMeters))
 
             // Phase 6 후속: destination pill 폐기 — 옵셔널 체이닝으로 안전 갱신(현재 nil, no-op).
             if let floor = vm.destinationFloorLevel {
@@ -3273,22 +3416,28 @@ extension ARNavigationViewController: ARNavigationLogicDelegate {
     }
 
     func setLocateButtonVisible(_ visible: Bool) {
-        if visible {
-            // 첫 측위 성공 이후엔 "재측정" 으로 라벨 전환.
-            if !hasLocalizedSuccessfully {
-                hasLocalizedSuccessfully = true
-                locateButton.setTitle("재측정", for: .normal)
-            }
-            locateButton.alpha = 0
-            locateButton.isHidden = false
-            UIView.animate(withDuration: 0.2) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.locateButton.layer.removeAllAnimations()
+            if visible {
+                // 자동 측위 흐름은 첫 성공 이후 "재측정". 수동 anchor 흐름은 logic 이 버튼 문구를 직접 제어.
+                if self.manualStartPoint == nil, !self.hasLocalizedSuccessfully {
+                    self.hasLocalizedSuccessfully = true
+                    self.locateButton.setTitle("재측정", for: .normal)
+                }
+                self.locateButton.isHidden = false
                 self.locateButton.alpha = 1
-            }
-        } else {
-            UIView.animate(withDuration: 0.2) {
-                self.locateButton.alpha = 0
-            } completion: { _ in
-                self.locateButton.isHidden = true
+                self.locateButton.isUserInteractionEnabled = true
+                self.view.bringSubviewToFront(self.locateButton)
+            } else {
+                self.locateButton.isUserInteractionEnabled = false
+                UIView.animate(withDuration: 0.2) {
+                    self.locateButton.alpha = 0
+                } completion: { finished in
+                    if finished && self.locateButton.alpha <= 0.01 {
+                        self.locateButton.isHidden = true
+                    }
+                }
             }
         }
     }
@@ -3310,12 +3459,29 @@ extension ARNavigationViewController: ARNavigationLogicDelegate {
     }
 
     func showFloorTransition(transitionType: String, targetFloor: Int?, currentFloor: Int?) {
-        // 라벨에 "목적지 NF" / "목적지 BN" 형태로 동적 표시. 층 정보 누락 시 폴백 문구.
-        if let floor = targetFloor {
-            floorTransitionLabel.text = "목적지 \(Self.formatFloorLabel(floor))"
-        } else {
-            floorTransitionLabel.text = "도착층으로 이동"
-        }
+        // 층간 이동 중에는 길안내를 멈추고, 이동 완료 후 수동 anchor 시나리오를 다시 시작한다.
+        sceneView.scene.rootNode.isHidden = true
+        hudContainerView.alpha = 0
+        hudContainerView.isHidden = true
+        floorNavigationContainerView.alpha = 0
+        floorNavigationContainerView.isHidden = true
+        routeCalculatingView.alpha = 0
+        routeCalculatingView.isHidden = true
+        manualDirectionAimView.alpha = 0
+        manualDirectionAimView.isHidden = true
+        locateButton.alpha = 0
+        locateButton.isHidden = true
+        routeResetControlView.alpha = 0
+        routeResetControlView.isUserInteractionEnabled = false
+        closeButton.alpha = 0
+        closeButton.isUserInteractionEnabled = false
+        isManualDirectionHintVisible = false
+        floorTransitionLabel.text = {
+            if let floor = targetFloor {
+                return "\(Self.formatFloorLabel(floor))로 이동 중\n도착하면 이동 완료"
+            }
+            return "층간 이동 중\n도착하면 이동 완료"
+        }()
         _ = (transitionType, currentFloor)
 
         floorTransitionOverlayView.alpha = 0
@@ -3337,6 +3503,11 @@ extension ARNavigationViewController: ARNavigationLogicDelegate {
             self.floorTransitionOverlayView.alpha = 0
         } completion: { _ in
             self.floorTransitionOverlayView.isHidden = true
+            self.sceneView.scene.rootNode.isHidden = false
+            self.routeResetControlView.alpha = 1
+            self.routeResetControlView.isUserInteractionEnabled = true
+            self.closeButton.alpha = 1
+            self.closeButton.isUserInteractionEnabled = true
         }
     }
 
@@ -3417,9 +3588,82 @@ extension ARNavigationViewController: ARNavigationLogicDelegate {
     func resetLocateButtonLabel() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            // 첫 측위 성공 상태 해제 → 라벨도 초기값("주변 스캔") 으로 복원.
+            // 첫 측위 성공 상태 해제 → 라벨도 초기값으로 복원.
             self.hasLocalizedSuccessfully = false
-            self.locateButton.setTitle("주변 스캔", for: .normal)
+            self.locateButton.setTitle(self.manualStartPoint == nil ? "주변 스캔" : "방향 맞추기", for: .normal)
+        }
+    }
+
+    func setLocateButtonTitle(_ title: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.locateButton.setTitle(title, for: .normal)
+        }
+    }
+
+    func setFloorNavigationMapExpanded(_ expanded: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            self?.setFloorNavigationExpanded(expanded, animated: true)
+        }
+    }
+
+    func showManualDirectionHint(_ visible: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.isManualDirectionHintVisible = visible
+            if visible {
+                self.locateButton.setTitle("방향 맞추기", for: .normal)
+                self.locateButton.layer.removeAllAnimations()
+                self.locateButton.isHidden = false
+                self.locateButton.alpha = 1
+                self.locateButton.isUserInteractionEnabled = true
+                self.routeCalculatingView.alpha = 0
+                self.routeCalculatingView.isHidden = true
+                self.manualDirectionAimView.alpha = self.isFloorNavigationExpanded ? 0 : 1
+                self.manualDirectionAimView.isHidden = self.isFloorNavigationExpanded
+                self.navCardView.alpha = 0
+                self.navCardSubView.alpha = 0
+                self.remainingCapsuleView.alpha = 0
+                self.navCardView.isUserInteractionEnabled = false
+                self.navCardSubView.isUserInteractionEnabled = false
+                self.remainingCapsuleView.isUserInteractionEnabled = false
+                self.setLocateButtonOnMapTopLeft(true)
+                if !self.isFloorNavigationExpanded {
+                    self.view.bringSubviewToFront(self.manualDirectionAimView)
+                }
+                self.view.bringSubviewToFront(self.locateButton)
+                UIView.animate(withDuration: 0.2) {
+                    self.routeCalculatingView.alpha = 0
+                    self.manualDirectionAimView.alpha = self.isFloorNavigationExpanded ? 0 : 1
+                    self.locateButton.alpha = 1
+                }
+            } else {
+                UIView.animate(withDuration: 0.2) {
+                    self.routeCalculatingView.alpha = 0
+                    self.manualDirectionAimView.alpha = 0
+                    self.navCardView.alpha = 1
+                    self.navCardSubView.alpha = 1
+                    self.remainingCapsuleView.alpha = 1
+                } completion: { _ in
+                    if !self.floorTransitionOverlayView.isHidden {
+                        self.routeCalculatingView.isHidden = true
+                        self.manualDirectionAimView.isHidden = true
+                        self.routeCalculatingLabel.text = "경로를 계산 중입니다…"
+                        return
+                    }
+                    if self.manualStartPoint == nil {
+                        self.setLocateButtonOnMapTopLeft(false)
+                    } else {
+                        self.setLocateButtonOnMapTopLeft(true)
+                        self.view.bringSubviewToFront(self.locateButton)
+                    }
+                    self.routeCalculatingView.isHidden = true
+                    self.manualDirectionAimView.isHidden = true
+                    self.routeCalculatingLabel.text = "경로를 계산 중입니다…"
+                    self.navCardView.isUserInteractionEnabled = true
+                    self.navCardSubView.isUserInteractionEnabled = true
+                    self.remainingCapsuleView.isUserInteractionEnabled = true
+                }
+            }
         }
     }
 }

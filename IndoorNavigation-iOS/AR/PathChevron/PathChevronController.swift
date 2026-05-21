@@ -113,7 +113,7 @@ final class PathChevronController {
             return
         }
 
-        // chevron Y 위치 — render 보정 꺼진 상태에서는 transform 결과 y 를 그대로 쓴다.
+        // chevron Y 위치 — AR 경로는 항상 바닥 기준 Y에 고정한다.
         let chevronY: Float = floorY + Float(Self.chevronExtrusionDepth) * Self.chevronScale / 2 + 0.005
 
         // 새 distribution 산출 — 즉시 적용하지 않고 재사용 가능 여부 판정 후 결정.
@@ -138,10 +138,9 @@ final class PathChevronController {
             var s: Float = Self.segmentStartOffset
             let endLimit: Float = len - Self.segmentEndPadding
             while s <= endLimit {
-                let t = s / len
                 let x = a.x + dirX * s
                 let z = a.z + dirZ * s
-                let y = Self.renderCorrectionsEnabled ? chevronY : a.y + (b.y - a.y) * t
+                let y = chevronY
                 let pos = simd_float3(x, y, z)
                 newDistribution.append(DistributionPoint(position: pos, yaw: yaw))
                 s += Self.spacing
