@@ -15,6 +15,9 @@ import simd
 
 final class ARMarkerController {
 
+    /// 마커 표시 보정 비활성화. false 면 거리 hide/pass, priority 재선정, 거리 scale 을 끔.
+    private static let displayCorrectionsEnabled = false
+
     // MARK: - 내부 상태
 
     /// 현재 표시 중인 단일 마커 정보 (있을 수 있음 / 없을 수 있음).
@@ -43,9 +46,13 @@ final class ARMarkerController {
     func update(activeMarkers: [ARMarkerNode], cameraPos: simd_float3, cameraForward: simd_float3) {
         guard let parent = parentNode else { return }
 
-        // 우선 마커 선택: nextTurn / destination / elevator / stairs 순.
-        // hidden 후보는 무시 (Logic 측에서 만들지 않음 권장이지만 안전망).
-        let desired = pickDesired(from: activeMarkers, cameraPos: cameraPos)
+        let desired = Self.displayCorrectionsEnabled
+            ? pickDesired(from: activeMarkers, cameraPos: cameraPos)
+            : activeMarkers.first(where: { marker in
+                if case .hidden = marker.kind { return false }
+                if case .passed = marker.kind { return false }
+                return true
+            })
 
         guard let desired = desired else {
             // 표시할 마커 없음 → 기존 마커 fadeOut 처리.
@@ -56,15 +63,20 @@ final class ARMarkerController {
         // 거리 산출 (XZ 평면)
         let d = horizontalDistance(from: cameraPos, to: desired.worldPosition)
 
-        // 방향성 판정: 마커가 카메라 뒤쪽인지 (XZ 평면). 부호만 보므로 정규화 불필요.
-        // dot((cam - marker), forwardXZ) > 0 → 마커는 카메라 뒤 = 사용자가 통과한 상태.
-        let backX = cameraPos.x - desired.worldPosition.x
-        let backZ = cameraPos.z - desired.worldPosition.z
-        let rawDot = backX * cameraForward.x + backZ * cameraForward.z
-        let markerBehind = rawDot > 0
+        let resolvedKind: MarkerKind
+        if Self.displayCorrectionsEnabled {
+            // 방향성 판정: 마커가 카메라 뒤쪽인지 (XZ 평면). 부호만 보므로 정규화 불필요.
+            // dot((cam - marker), forwardXZ) > 0 → 마커는 카메라 뒤 = 사용자가 통과한 상태.
+            let backX = cameraPos.x - desired.worldPosition.x
+            let backZ = cameraPos.z - desired.worldPosition.z
+            let rawDot = backX * cameraForward.x + backZ * cameraForward.z
+            let markerBehind = rawDot > 0
 
-        // 거리 기반 desiredState (사양 §3 + B+D 보정) — Logic 이 보낸 kind 를 그대로 따르되, 거리/방향 임계로 hidden/passed 보정.
-        let resolvedKind = resolveKind(rawKind: desired.kind, distance: d, markerBehind: markerBehind)
+            // 거리 기반 desiredState (사양 §3 + B+D 보정) — Logic 이 보낸 kind 를 그대로 따르되, 거리/방향 임계로 hidden/passed 보정.
+            resolvedKind = resolveKind(rawKind: desired.kind, distance: d, markerBehind: markerBehind)
+        } else {
+            resolvedKind = desired.kind
+        }
 
         switch resolvedKind {
         case .hidden:
@@ -99,8 +111,7 @@ final class ARMarkerController {
         distance: Float,
         parent: SCNNode
     ) {
-        // 거리 스케일
-        let s = clampScale(distance / 10.0)
+        let s = Self.displayCorrectionsEnabled ? clampScale(distance / 10.0) : 1.0
 
         guard var entry = current else {
             // 신규 enter 애니메이션

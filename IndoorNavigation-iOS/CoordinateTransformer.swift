@@ -3,8 +3,8 @@ import Foundation
 
 struct CoordinateTransformer {
 
-    /// Server camera frame (X forward, Y up, Z right) → ARKit camera frame (X right, Y up, Z back).
-    /// ARKit X = +Server Z, ARKit Y = +Server Y, ARKit Z = -Server X. det=+1, rigid.
+    /// Server camera frame → ARKit/SceneKit camera frame.
+    /// Requested mapping: ARKit X = +Server Z, ARKit Y = +Server Y, ARKit Z = -Server X. det=+1, rigid.
     ///
     /// The server world uses Z as vertical, while route steps move on the server XY plane.
     /// With this camera-frame bridge, points on the same server floor stay on ARKit's XZ
@@ -20,7 +20,7 @@ struct CoordinateTransformer {
         /// camera position in server world (Z-up RH; 경로 step 좌표와 동일 frame)
         let serverPosition: simd_float3
         /// R_world_from_camera. simd_float4x4(quat) 의 회전부가 그대로 R_world_from_camera. .inverse 적용 X.
-        /// camera frame = X forward, Y up, Z right.
+        /// camera frame = X right, Y forward, Z up.
         let serverQuaternion: simd_quatf
         /// ARKit world ← camera (frame.camera.transform 시점값)
         let arCameraPose: simd_float4x4

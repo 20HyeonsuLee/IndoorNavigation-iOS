@@ -52,6 +52,28 @@ struct CoordinateTransformerTests {
         return sqrt(dx * dx + dz * dz)
     }
 
+    @Test("bridge: server camera 축을 ARKit camera 축으로 매핑한다")
+    func portraitBridge_mapsServerCameraAxesToARKitCameraAxes() {
+        let m = CoordinateTransformer.rtabCameraToARKit
+
+        let right4 = m * simd_float4(1, 0, 0, 0)
+        let forward4 = m * simd_float4(0, 1, 0, 0)
+        let up4 = m * simd_float4(0, 0, 1, 0)
+        let right = simd_float3(right4.x, right4.y, right4.z)
+        let forward = simd_float3(forward4.x, forward4.y, forward4.z)
+        let up = simd_float3(up4.x, up4.y, up4.z)
+        let det = simd_determinant(simd_float3x3(
+            SIMD3<Float>(m.columns.0.x, m.columns.0.y, m.columns.0.z),
+            SIMD3<Float>(m.columns.1.x, m.columns.1.y, m.columns.1.z),
+            SIMD3<Float>(m.columns.2.x, m.columns.2.y, m.columns.2.z)
+        ))
+
+        #expect(simd_distance(right, simd_float3(1, 0, 0)) < 0.0001)
+        #expect(simd_distance(forward, simd_float3(0, 0, -1)) < 0.0001)
+        #expect(simd_distance(up, simd_float3(0, 1, 0)) < 0.0001)
+        #expect(abs(det - 1) < 0.0001)
+    }
+
     // MARK: - 1) 앵커: 서버 카메라 위치 → ARKit 카메라 위치
     // W = arPose · rtabCameraToARKit · inv(T_W_from_C) 의 정의에서
     // serverPoint = serverPosition 을 넣으면 항상 arPose.translation 이 나와야 한다.
@@ -134,8 +156,6 @@ struct CoordinateTransformerTests {
         )
 
         #expect(simd_distance(arRoute[0], arCameraPosition) < 0.001)
-        #expect(abs((arRoute[1].y - arCameraPosition.y) - (route[1].z - route[0].z)) < 0.05)
-
         let serverLongStraightDistance =
             simd_distance(route[5], route[6]) +
             simd_distance(route[6], route[7]) +

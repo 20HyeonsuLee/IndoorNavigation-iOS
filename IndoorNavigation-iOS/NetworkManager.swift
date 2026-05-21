@@ -136,32 +136,6 @@ class NetworkManager {
         }
     }
 
-    /// 첫 호출 시 서버 cache build 가 30~60초 걸릴 수 있어 timeout 90s.
-    func featurePointsLookup(buildingId: String,
-                             request requestDto: FeatureLookupRequest,
-                             completion: @escaping (Result<FeatureLookupResponse, Error>) -> Void) {
-        guard let url = URL(string: "\(baseURL)/buildings/\(buildingId)/feature-points/lookup") else { return }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 90
-
-        do {
-            request.httpBody = try JSONEncoder().encode(requestDto)
-            log("REQ", "POST lookup queries=\(requestDto.queries.count)")
-        } catch {
-            completion(.failure(error))
-            return
-        }
-
-        Self.performJSON(request) { (result: Result<FeatureLookupResponse, Error>) in
-            if case .success(let resp) = result {
-                log("RES", "lookup: keyframes \(resp.keyframes.count), \(resp.stats.byteSize / 1024)KB")
-            }
-            completion(result)
-        }
-    }
-
     func findRouteByCoordinates(buildingId: String,
                                 floorId: String,
                                 request requestDto: FloorCoordinateRouteRequest,
@@ -218,10 +192,10 @@ class NetworkManager {
     // MARK: - SLAM Localize V3
 
     /// `POST /api/slam/v3/localize` — multipart 이미지 업로드.
-    /// 서버에서 SuperPoint 추출 + LightGlue 매칭 + PnP 까지 수행 — 5장 처리에 30초+ 걸려 timeout 90s.
+    /// 서버 측 visual localization 전체 처리 — 5장 처리에 30초+ 걸려 timeout 90s.
     ///
-    /// 신서버 스펙: `building_id` / `map_id` / `floor_id` 는 query parameter, multipart 본문에는 images + depths 만.
-    /// `depths` 는 LiDAR sceneDepth FP32 raw bytes (옵셔널 — 서버는 곧 optional 로 변경 예정).
+    /// 신서버 스펙: `building_id` / `map_id` / `floor_id` 는 query parameter, multipart 본문에는 images 만 전송.
+    /// `depths` 파라미터는 호출부 호환성만 유지하고 전송하지 않는다.
     /// `floorId` 는 신서버에서 uuid 문자열로 전달 (이전엔 floorLevel Int 였음).
     func localizeV3(buildingId: String,
                     images: [UIImage],
@@ -259,21 +233,10 @@ class NetworkManager {
             body.append("\r\n".data(using: .utf8)!)
         }
 
-        // depth 첨부 — LiDAR 미지원 단말이면 nil 이라 첨부 X (서버는 optional 처리 예정).
-        if let depths, !depths.isEmpty {
-            for (index, depthData) in depths.enumerated() {
-                body.append("--\(boundary)\r\n".data(using: .utf8)!)
-                body.append("Content-Disposition: form-data; name=\"depths\"; filename=\"depth\(index).bin\"\r\n".data(using: .utf8)!)
-                body.append("Content-Type: application/octet-stream\r\n\r\n".data(using: .utf8)!)
-                body.append(depthData)
-                body.append("\r\n".data(using: .utf8)!)
-            }
-        }
-
         body.append("--\(boundary)--\r\n".data(using: .utf8)!)
         request.httpBody = body
 
-        log("REQ", "POST localize images=\(images.count) depths=\(depths?.count ?? 0) floorId=\(floorId ?? "ANY") mapId=\(mapId ?? "ANY") body=\(body.count / 1024)KB")
+        log("REQ", "POST localize images=\(images.count) depths=0 floorId=\(floorId ?? "ANY") mapId=\(mapId ?? "ANY") body=\(body.count / 1024)KB")
 
         Self.performJSON(request) { (result: Result<SLAMLocalizeResponse, Error>) in
             if case .success(let resp) = result {

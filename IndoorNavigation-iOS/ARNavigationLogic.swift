@@ -72,16 +72,6 @@ protocol ARNavigationLogicDelegate: AnyObject {
 
 class ARNavigationLogic {
 
-    /// LightGlue 비활성 (2026-05-10) — 매처 정확도 한계 확정으로 Phase 4 추적 루프 정지.
-    /// SuperPoint 추출 + V3 측위 + path 렌더 + 정적 checkpoint 만 유지.
-    /// 모델 자원(LightGlueMatcher.mlpackage) 은 추후 재활성화 위해 보존.
-    static let useLightGlueMatcher: Bool = false
-
-    /// SuperPoint 추출 비활성 (2026-05-10) — 발열/배터리 절감용 일시 OFF.
-    /// V3 측위는 서버 측 SuperPoint 추출이라 클라 추출 없이도 정상 동작.
-    /// 모델 자원(SuperPoint.mlpackage) 은 추후 재활성화 위해 보존.
-    static let useSuperPointExtractor: Bool = false
-
     #if DEBUG
     /// Mock localize fixture 사용 (2026-05-13 사용자 JSON). true 면 스캔→캡처/네트워크 모두 우회.
     /// 즉시 fixture 데이터로 handleLocalizeV3Success 동등 상태 세팅 + drawPathFromSteps 호출.
@@ -124,9 +114,11 @@ class ARNavigationLogic {
     }
 
     // 다중 프레임 캡처
-    // TODO(서버답): V3 권장 이미지 개수 4-5장 가정
-    let maxImages = 5
+    // 측위 latency 최소화: 최초/주기 측위 모두 단일 프레임만 서버 전송.
+    let maxImages = 1
     let captureInterval: TimeInterval = 0.8
+    private static let localizeMinConfidence: Double = 0.8
+    private static let initialLocalizationTimeoutSec: TimeInterval = 10.0
     /// 캡처 시점 카메라 이동 속도 임계 (m/s). 초과 시 motion blur 우려로 skip.
     let captureMaxTranslationVel: Float = 0.3
     /// 캡처 시점 카메라 회전 속도 임계 (rad/s ≈ 30°/s). 초과 시 skip.
@@ -139,10 +131,10 @@ class ARNavigationLogic {
     private var localizedAreaId: String?  // V3 응답 areaId — pathfinding/map 호출에 동반.
     private var capturedImages: [UIImage] = []
     private var capturedARPoses: [simd_float4x4] = []
-    /// LiDAR sceneDepth FP32 raw bytes. capturedImages 와 같은 인덱스로 채움.
-    /// LiDAR 미지원 단말 / sceneDepth 미활성이면 빈 배열 — server multipart 에 첨부 안 함.
-    private var capturedDepths: [Data] = []
     private var captureTimer: Timer?
+    private var initialLocalizationStartedAt: TimeInterval?
+    private var initialLocalizationTimeoutTimer: Timer?
+    private var isInitialLocalizeRequestInFlight: Bool = false
 
     // LocalizeDebugLogger 용 — drawPathFromSteps 까지 살아남을 데이터
     private var lastLocalizeResponse: SLAMLocalizeResponse?
@@ -162,6 +154,8 @@ class ARNavigationLogic {
 
     // PathChevron 시스템 (sphere + line path 시각화 대체)
     private let pathChevronController = PathChevronController()
+    /// Marker/turn arrow Y 보정은 디버깅 중 비활성.
+    private static let arObjectFloorYCorrectionEnabled = false
     /// 최근 1Hz tick 시점의 카메라 XZ 위치 캐시 — drawPathFromSteps 가 chevron 분포 카메라 기준 spawn cursor 결정에 사용.
     private var lastCameraPos: simd_float3?
 
@@ -183,51 +177,18 @@ class ARNavigationLogic {
     // 방향 안내 (Phase 5)
     private let guidanceDirector = GuidanceDirector()
 
-    // MARK: - SuperPoint (Phase 7)
-
-    /// SuperPoint 추출기. 기본은 ML 구현(SuperPointExtractorML), DEBUG 빌드에서 UserDefaults
-    /// `useSuperPointStub == true` 면 stub 으로 폴백. ML init 실패 시에도 stub 폴백.
-    private var superPointExtractor: SuperPointExtracting?
-    /// 추론 빈도 제어 (정지/걷기/회전 + thermal throttle).
-    private let cadenceController = InferenceCadenceController()
-    /// 최근 추론 시간(ms) ring buffer (capacity 100). DEBUG 빌드에서 mean/p95 산출에 사용.
-    private var inferenceTimesMs: [Double] = []
-    private let inferenceTimesCapacity: Int = 100
-    #if DEBUG
-    /// 디버그 시각화 컨트롤러 (옵셔널 weak). 본 모듈은 디버그 폴더 타입을 단방향 의존만 — receiveFrame 호출만 한다.
-    private weak var superPointDebug: SuperPointDebugController?
-    #endif
-
-    // MARK: - Phase 8 mock matching (mock bundle 호환성 검증)
-    /// 서버 endpoint 결정 전 mock JSON bundle 로드. extract 결과와 매칭해 호환성 검증.
-    private var localizationBundle: LocalizationBundle?
-    /// keyframe 별 base64 디코딩된 descriptor bytes 캐시 (반복 디코딩 회피).
-    private var keyframeDescriptorCache: [Data] = []
-    /// NetworkBundleProvider strong reference — fetch completion 까지 인스턴스 살려둠
-    /// (로컬 변수만 두면 setupSuperPointExtractor 종료 시 deallocated → completion silent return).
-    private var networkBundleProvider: NetworkBundleProvider?
-    /// PnP solver — RANSAC 으로 outlier 매칭에 면역. iter 100, inlier 임계 20px (intrinsics
-    /// 불일치 미세 reproj 차이 흡수 — 단계 5 클라 K 정확화 전 잠정), 최소 inlier 8.
-    /// 단순 DLT 단독은 outlier 1~2 개에도 reproj 폭주하므로 실측에서 무용지물 (관찰됨).
-    private let pnpSolver: PnPSolving = RansacPnPSolver(
-        iterations: 100,
-        inlierThresholdPx: 20.0,
-        minInliers: 8
-    )
-    /// PnP 최소 매칭 점 수 (DLT 이론상 6, 실용은 더 많을수록 안정).
-    private let pnpMinPairs: Int = 6
-
     // MARK: - Wall centering (drift 보정 — LiDAR mesh 기반)
+    private static let wallCenteringEnabled = false
     private var wallCenteringController: WallCenteringController?
     private var floorMapPolygonRingsCache: [[CGPoint]] = []
 
     // MARK: - 주기 재측위 (V3 only)
-    /// LightGlue 기반 추적이 비활성된 상태에서 ARKit pose 누적 drift 를 보정하는 주기적 V3 측위.
-    /// `startPeriodicRelocalize` 가 초기 측위 성공 후 타이머 시작 → cadence 마다 3장 캡처 → V3 호출.
+    /// ARKit pose 누적 drift 를 서버 V3 측위로 보정하는 주기적 재측위.
+    /// `startPeriodicRelocalize` 가 초기 측위 성공 후 타이머 시작 → cadence 마다 1장 캡처 → V3 호출.
     /// 응답 pose 는 기존 `localizedPose` 와 `blendAlpha` 로 SLERP/lerp blend (서서히 보정).
     /// `matchedARPose` 도 같은 alpha 로 blend 해 서버 pose 와 AR pose pair 의 정합성을 유지.
     private let periodicRelocalizeIntervalSec: TimeInterval = 2.0
-    private let periodicRelocalizeImageCount: Int = 3
+    private let periodicRelocalizeImageCount: Int = 1
     private let periodicRelocalizeCaptureInterval: TimeInterval = 0.4
     /// 한 번 점프 크기 축소 — 1단계 quick win (0.3 → 0.18). 더 자주 blend 되더라도 한 번 변화량 작게.
     private let periodicRelocalizeBlendAlpha: Float = 0.18
@@ -235,17 +196,8 @@ class ARNavigationLogic {
     /// 좌회전 후 첫 측위 같은 케이스 — blend 끌어당김으로 인한 wrong-jump 회피.
     /// 1단계 quick win — 2.0 → 3.0 상향. hard-set(즉시 점프) 발동 빈도 감소.
     private let periodicRelocalizeHardSetThresholdM: Float = 3.0
-    /// 주기 V3 재측위 confidence 가드. 초기 측위와 같은 기준으로 wrong-match 위험 응답을 무시.
-    private let periodicRelocalizeMinConfidence: Double = 0.65
-    /// 주기 V3 재측위 feature match 수 가드. confidence 만으로는 pose jump 를 충분히 설명하지 못해 병행 검증.
-    private let periodicRelocalizeMinMatches: Int = 80
-    /// 이전 pose 대비 서버 회전 변화가 이 값보다 크면 wrong-match 가능성이 높아 무시.
-    private let periodicRelocalizeMaxRotationDeltaDeg: Float = 45.0
-    /// 서버 pose 이동량이 ARKit 캡처 pose 이동량보다 이 값 이상 더 크고 ratio 도 크면 무시.
-    private let periodicRelocalizeMaxServerARDistanceGapM: Float = 2.5
-    private let periodicRelocalizeMaxServerARDistanceRatio: Float = 2.5
-    /// 직전 주기 측위 발사 시점 카메라 위치(XZ) 와의 최소 이동 거리. 정지 상태 V3 호출 회피.
-    private static let periodicRelocalizeMinTravelM: Float = 2.0
+    /// 주기 V3 재측위 confidence 가드. 나머지 quality guard 는 디버깅 중 비활성.
+    private let periodicRelocalizeMinConfidence: Double = 0.8
     /// 캡처 시작 후 N장 도달까지 허용 timeout. limited tracking 무한 대기 → in-flight 락 영구 점유 방지.
     private static let periodicRelocalizeCaptureTimeoutSec: TimeInterval = 5.0
     private var periodicRelocalizeTimer: Timer?
@@ -253,43 +205,13 @@ class ARNavigationLogic {
     private var isPeriodicRelocalizeInFlight: Bool = false
     private var periodicCapturedImages: [UIImage] = []
     private var periodicCapturedARPoses: [simd_float4x4] = []
-    /// 주기 V3 재측위용 LiDAR sceneDepth FP32 raw bytes. periodicCapturedImages 와 짝.
-    private var periodicCapturedDepths: [Data] = []
     /// 직전 주기 측위 발사 시점 카메라 위치 캐시(XZ만 사용). nil 이면 첫 cadence 강제 통과.
     private var lastPeriodicRelocalizeCameraPos: simd_float3?
     /// 캡처 시작 시각(Date timeIntervalSince1970). timeout 판정에 사용. 정상/abort 시 nil 로 정리.
     private var periodicCaptureStartTime: TimeInterval?
 
-    // MARK: - Phase 8 추적 cadence (A 트랙)
-    /// 추적 측위 주기 (초). SuperPoint ~700ms + LightGlue 5kf × ~100ms ≈ 1.2s.
-    /// cadence 5.0s = thermal throttle 회피 + prefix drop 충분 빈도.
-    private let trackingCadenceSec: TimeInterval = 5.0
-    /// 매 tick 매칭할 후보 keyframe 최대 개수 (candidates 앞쪽부터).
-    /// prefix drop 모델상 사용자는 인덱스 0~N 근처 → 19개 모두 매칭 불요.
-    private let trackingMatchTopK: Int = 5
-    /// 추적 timer.
-    private var trackingTimer: Timer?
-    /// 추적 추론 큐 — userInitiated.
-    private let trackingQueue = DispatchQueue(label: "tracking.lightglue", qos: .userInitiated)
-    /// tick 간 큐 쌓임 방지. main 전용.
-    private var isTrackingTickInFlight: Bool = false
-    /// 도착 임계 (m). TODO(A1).
-    private let trackingArrivalThresholdM: Float = 1.0
+    // MARK: - Route state
 
-    // Phase 8 keyframe 단계 추적 (A 트랙 재설계)
-    /// 진행 방향 정렬된 후보 — 인덱스 0 이 시작쪽(목적지로부터 먼 점), 마지막 인덱스가 목적지쪽(가장 가까운 점).
-    /// tick 마다 best 까지 prefix drop — "지워나감" 모델.
-    private var trackingKeyframeCandidates: [BundleKeyframe] = []
-    /// 단일 흰색 원형 바닥 마커. 다음 keyframe 위치를 표시.
-    private var checkpointNode: SCNNode?
-    /// 직전 tick best — 변화 추적 로그용.
-    private var lastBestKeyframeIndex: Int?
-    /// fetchBundleForPath 시점에 보관한 query 좌표열. 새 lookup 트리거 시 다음 좌표 결정용.
-    private var pathQueryPoints: [NetworkBundleProvider.QueryPoint] = []
-    /// 다음 query 좌표 커서. triggerNewLookup 호출 시 +1.
-    private var consumedQueryPointIndex: Int = 0
-    /// pathfinding steps 시각화용 노드 (sphere + 인접 segment cylinder).
-    private var pathNodes: [SCNNode] = []
     /// drawPathFromSteps 가 받은 마지막 steps — PnP 보정 후 재렌더용.
     private var lastPathSteps: [PathStep] = []
     private var floorMapCache: [String: FloorMapResponse] = [:]
@@ -310,10 +232,6 @@ class ARNavigationLogic {
     /// turn step 3D 화살표 진입 임계 (XZ, m). 카메라 ↔ turn step 거리 ≤ 10m 일 때 NextArrow 진입 (사양 §3).
     private static let turnArrowLookaheadM: Double = 10.0
 
-    /// LightGlue 매칭 엔진 — 토글 ON 시에만 init. mlpackage 미배치/load 실패 시 nil → fallback.
-    // 비활성: useLightGlueMatcher=false. 인스턴스화 회피로 mlpackage 로드 비용 절감.
-    private lazy var lightGlueMatcher: LightGlueMatcherEngine? = { return nil }()
-
     // MARK: - 외부 노출
 
     func setGuidanceDelegate(_ delegate: GuidanceDirectorDelegate) {
@@ -330,69 +248,8 @@ class ARNavigationLogic {
         pathChevronController.setHidden(hidden)
     }
 
-    /// SuperPoint extractor 인스턴스화 + warmUp. ViewController에서 viewDidLoad 끝에 호출.
-    /// 기본 경로: SuperPointExtractorML (Core ML 추론). DEBUG 빌드에서 UserDefaults
-    /// `useSuperPointStub` 가 true 면 stub 으로 강제 폴백. ML init 실패 시에도 stub 폴백.
-    func setupSuperPointExtractor() {
-        guard Self.useSuperPointExtractor else {
-            print("[SuperPoint] 비활성 — 발열 절감용 OFF. mlpackage 로드/warmUp 회피.")
-            return
-        }
-        let useStub: Bool = {
-            #if DEBUG
-            return UserDefaults.standard.bool(forKey: "useSuperPointStub")
-            #else
-            return false
-            #endif
-        }()
-
-        if useStub {
-            let stub = SuperPointExtractorStub()
-            stub.warmUp()
-            superPointExtractor = stub
-            return
-        }
-
-        do {
-            let ml = try SuperPointExtractorML()
-            ml.onInferenceTimeMs = { [weak self] ms in self?.recordInferenceTime(ms) }
-            ml.warmUp()
-            superPointExtractor = ml
-        } catch {
-            let stub = SuperPointExtractorStub()
-            stub.warmUp()
-            superPointExtractor = stub
-        }
-
-    }
-
-    /// SuperPointExtractorML 의 onInferenceTimeMs 콜백으로부터 호출. 최근 100개만 유지.
-    /// DEBUG 빌드에서는 mean/p95 ms 를 디버그 컨트롤러에 전달한다.
-    private func recordInferenceTime(_ ms: Double) {
-        inferenceTimesMs.append(ms)
-        if inferenceTimesMs.count > inferenceTimesCapacity {
-            inferenceTimesMs.removeFirst(inferenceTimesMs.count - inferenceTimesCapacity)
-        }
-        #if DEBUG
-        let times = inferenceTimesMs
-        guard !times.isEmpty else { return }
-        let mean = times.reduce(0, +) / Double(times.count)
-        let sorted = times.sorted()
-        let pIdx = min(sorted.count - 1, Int(ceil(Double(sorted.count) * 0.95)) - 1)
-        let p95 = sorted[max(0, pIdx)]
-        superPointDebug?.updateInferenceTime(meanMs: mean, p95Ms: p95)
-        #endif
-    }
-
-    #if DEBUG
-    /// 디버그 시각화 컨트롤러 연결 (DEBUG 빌드 전용).
-    func attachSuperPointDebug(_ debug: SuperPointDebugController) {
-        superPointDebug = debug
-    }
-    #endif
-
     /// ARSessionDelegate.session(_:didUpdate:) 에서 매 프레임 호출.
-    /// cadence 통과 시에만 extract 수행하고, DEBUG 빌드에서 디버그 오버레이로 결과 전달.
+    /// 2D 지도 위치와 AR 경로 UI만 갱신한다.
     func processARFrame(_ frame: ARFrame) {
         // Phase 6: 2D 지도 위치는 매 AR frame 갱신하고, 텍스트 step vm만 1Hz throttle.
         if !lastPathSteps.isEmpty {
@@ -427,49 +284,6 @@ class ARNavigationLogic {
                 lastCameraPos = cam
             }
         }
-
-        guard Self.useSuperPointExtractor else { return }
-        guard let extractor = superPointExtractor else { return }
-
-        let thermal = ProcessInfo.processInfo.thermalState
-        guard cadenceController.shouldRunInference(
-            cameraTransform: frame.camera.transform,
-            timestamp: frame.timestamp,
-            thermalState: thermal
-        ) else { return }
-
-        let intrinsics = frame.camera.intrinsics
-        // 디바이스 자세 → SuperPoint 입력 orientation 결정. ARFrame raw 는 항상 landscape 라
-        // 사용자가 폰 portrait 면 90° CW 회전 후 가로 띠 crop 으로 upright 입력을 만든다.
-        let deviceIsLandscape = UIDevice.current.orientation.isLandscape
-        let orientation: InputOrientation = deviceIsLandscape ? .landscape : .portrait
-        let result = extractor.extract(
-            image: frame.capturedImage,
-            intrinsics: intrinsics,
-            timestamp: frame.timestamp,
-            orientation: orientation
-        )
-
-        #if DEBUG
-        if let debug = superPointDebug {
-            debug.frameDumper.consumeIfRequested(
-                frame: result,
-                arPose: frame.camera.transform
-            ) { res in
-                switch res {
-                case .success:
-                    debug.notifyDumpResult(success: true)
-                case .failure:
-                    debug.notifyDumpResult(success: false)
-                }
-            }
-        }
-        #endif
-
-        #if DEBUG
-        superPointDebug?.receiveFrame(result)
-        #endif
-        _ = result
     }
 
     // MARK: - 다중 프레임 캡처 후 Localize
@@ -478,8 +292,6 @@ class ARNavigationLogic {
     /// 화면 더블탭으로 측위 재시작 시에도 재사용.
     private func resetForNewTrial() {
         // SCNNode 제거
-        checkpointNode?.removeFromParentNode()
-        checkpointNode = nil
         destinationPinNode = nil
         pathChevronController.clear()
         delegate?.updateTurnArrow(nil)
@@ -488,10 +300,12 @@ class ARNavigationLogic {
         // timer 정지
         arrivalCheckTimer?.invalidate()
         arrivalCheckTimer = nil
-        trackingTimer?.invalidate()
-        trackingTimer = nil
         captureTimer?.invalidate()
         captureTimer = nil
+        initialLocalizationTimeoutTimer?.invalidate()
+        initialLocalizationTimeoutTimer = nil
+        initialLocalizationStartedAt = nil
+        isInitialLocalizeRequestInFlight = false
         stopPeriodicRelocalize()
         wallCenteringController?.stop()
         wallCenteringController = nil
@@ -506,28 +320,15 @@ class ARNavigationLogic {
         destinationARPosition = nil
         lastStartSnapDistance = nil
         hasNotifiedArrival = false
-        isTrackingTickInFlight = false
-        trackingKeyframeCandidates = []
-        lastBestKeyframeIndex = nil
-        pathQueryPoints = []
-        consumedQueryPointIndex = 0
-        pathNodes.forEach { $0.removeFromParentNode() }
-        pathNodes = []
         lastPathSteps = []
         floorMapRequestGeneration += 1
         delegate?.hideFloorNavigationMap()
         currentStepIndex = 0
         lastNavStepTickAt = 0
 
-        // bundle 클리어
-        localizationBundle = nil
-        keyframeDescriptorCache = []
-        networkBundleProvider = nil
-
         // capture 버퍼 클리어
         capturedImages = []
         capturedARPoses = []
-        capturedDepths = []
         lastCaptureTimestamp = nil
 
         // GuidanceDirector 도 reset (Phase 5 dead path 지만 호출 부수효과 없게)
@@ -567,9 +368,62 @@ class ARNavigationLogic {
         delegate?.updateStatus("천천히 주변을 둘러보세요", color: .white)
         delegate?.setCaptureProgress(phase: .capturing)
 
+        beginInitialLocalizationRetryWindow()
+        startInitialCapture()
+    }
+
+    private func beginInitialLocalizationRetryWindow() {
+        initialLocalizationStartedAt = Date().timeIntervalSince1970
+        isInitialLocalizeRequestInFlight = false
+        initialLocalizationTimeoutTimer?.invalidate()
+        initialLocalizationTimeoutTimer = Timer.scheduledTimer(
+            withTimeInterval: Self.initialLocalizationTimeoutSec,
+            repeats: false
+        ) { [weak self] _ in
+            self?.failInitialLocalization(message: "10초 동안 위치를 찾지 못했어요.\n다시 한번 스캔해 주세요.")
+        }
+    }
+
+    private func clearInitialLocalizationRetryWindow() {
+        initialLocalizationTimeoutTimer?.invalidate()
+        initialLocalizationTimeoutTimer = nil
+        initialLocalizationStartedAt = nil
+        isInitialLocalizeRequestInFlight = false
+    }
+
+    private func startInitialCapture() {
+        capturedImages = []
+        capturedARPoses = []
+        lastCaptureTimestamp = nil
+        captureTimer?.invalidate()
+        delegate?.setScanningOverlay(visible: true)
+        delegate?.setCaptureProgress(phase: .capturing)
         captureTimer = Timer.scheduledTimer(withTimeInterval: captureInterval, repeats: true) { [weak self] _ in
             self?.captureOneFrame()
         }
+    }
+
+    private func failInitialLocalization(message: String) {
+        captureTimer?.invalidate()
+        captureTimer = nil
+        clearInitialLocalizationRetryWindow()
+        delegate?.setLoading(false)
+        delegate?.setCaptureProgress(phase: nil)
+        delegate?.setScanningOverlay(visible: false)
+        delegate?.showScanFailed(message: message)
+        delegate?.setLocateButtonVisible(true)
+    }
+
+    private func retryInitialLocalizationIfAllowed(reason: String) -> Bool {
+        guard let startedAt = initialLocalizationStartedAt else { return false }
+        let elapsed = Date().timeIntervalSince1970 - startedAt
+        guard elapsed < Self.initialLocalizationTimeoutSec else { return false }
+        print(String(format: "[Localize] retry — %@ elapsed=%.1fs/%.1fs",
+                     reason, elapsed, Self.initialLocalizationTimeoutSec))
+        delegate?.updateStatus("위치를 다시 확인 중...", color: .white)
+        isInitialLocalizeRequestInFlight = false
+        startInitialCapture()
+        return true
     }
 
     private func captureOneFrame() {
@@ -631,10 +485,6 @@ class ARNavigationLogic {
 
         capturedImages.append(uiImage)
         capturedARPoses.append(frame.camera.transform)
-        if let depthPB = frame.sceneDepth?.depthMap,
-           let depthData = Self.depthMapData(from: depthPB) {
-            capturedDepths.append(depthData)
-        }
         lastCaptureTimestamp = frame.timestamp
 
         let count = capturedImages.count
@@ -647,34 +497,6 @@ class ARNavigationLogic {
         }
     }
 
-    /// `kCVPixelFormatType_DepthFloat32` CVPixelBuffer → FP32 raw little-endian bytes.
-    /// row stride padding 이 width*4 와 다를 수 있어 row 단위로 복사.
-    /// 다른 픽셀 포맷(혹은 nil) 이면 nil 반환 — multipart 첨부 skip.
-    static func depthMapData(from pixelBuffer: CVPixelBuffer) -> Data? {
-        guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_DepthFloat32 else {
-            return nil
-        }
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-        let rowBytes = width * MemoryLayout<Float32>.size
-        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
-
-        var data = Data(count: height * rowBytes)
-        data.withUnsafeMutableBytes { destRaw in
-            guard let destBase = destRaw.baseAddress else { return }
-            for row in 0..<height {
-                let src = base.advanced(by: row * bytesPerRow)
-                let dst = destBase.advanced(by: row * rowBytes)
-                memcpy(dst, src, rowBytes)
-            }
-        }
-        return data
-    }
-
     func stopCapture() {
         captureTimer?.invalidate()
         captureTimer = nil
@@ -684,16 +506,18 @@ class ARNavigationLogic {
     /// V3 측위 흐름 — multipart 업로드 + SLAMLocalizeResponse 핸들링.
     private func sendToServer() {
         guard !capturedImages.isEmpty else {
-            delegate?.setLoading(false)
-            delegate?.setCaptureProgress(phase: nil)
-            delegate?.setScanningOverlay(visible: false)
-            delegate?.showScanFailed(message: "캡처된 이미지가 없어요.\n다시 시도해 주세요.")
-            delegate?.setLocateButtonVisible(true)
+            if !retryInitialLocalizationIfAllowed(reason: "empty_capture") {
+                failInitialLocalization(message: "캡처된 이미지가 없어요.\n다시 시도해 주세요.")
+            }
             return
         }
 
         // 캡처 완료 → 서버 측위 phase 전환 (VC 가 progress bar 35→95% 자동 애니메이션)
         delegate?.setCaptureProgress(phase: .localizing)
+        isInitialLocalizeRequestInFlight = true
+        let requestStartedAt = initialLocalizationStartedAt
+        let images = capturedImages
+        let poses = capturedARPoses
 
         // 신서버 floorId 는 uuid 문자열. 우선순위:
         //   1) localizedFloorId — 최근 측위 성공 결과 (정상 흐름)
@@ -705,70 +529,90 @@ class ARNavigationLogic {
             if let f = pendingTargetFloorId, !f.isEmpty { return f }
             return (userCurrentFloorId?.isEmpty == false) ? userCurrentFloorId : nil
         }()
-        let depthsForUpload: [Data]? = capturedDepths.isEmpty ? nil : capturedDepths
-
         NetworkManager.shared.localizeV3(
             buildingId: buildingId,
-            images: capturedImages,
-            depths: depthsForUpload,
+            images: images,
+            depths: nil,
             mapId: nil,
             floorId: floorIdHint
         ) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.delegate?.setCaptureProgress(phase: nil)
-                self.delegate?.setScanningOverlay(visible: false)
                 switch result {
                 case .success(let response):
-                    self.handleLocalizeV3Success(response: response)
+                    self.handleLocalizeV3Success(
+                        response: response,
+                        capturedPoses: poses,
+                        capturedImages: images,
+                        requestStartedAt: requestStartedAt
+                    )
                 case .failure:
-                    self.delegate?.setLoading(false)
-                    self.delegate?.showScanFailed(message: "서버 연결에 실패했어요.\n다시 한번 스캔해 주세요.")
-                    self.delegate?.setLocateButtonVisible(true)
+                    self.isInitialLocalizeRequestInFlight = false
+                    if requestStartedAt == nil || requestStartedAt == self.initialLocalizationStartedAt,
+                       self.retryInitialLocalizationIfAllowed(reason: "network_failure") {
+                        return
+                    }
+                    self.failInitialLocalization(message: "서버 연결에 실패했어요.\n다시 한번 스캔해 주세요.")
                 }
             }
         }
     }
 
     /// V3 측위 응답 핸들러 — showScanComplete + V3 pathfinding 시작.
-    private func handleLocalizeV3Success(response: SLAMLocalizeResponse) {
-        guard response.confidence >= 0.65 else {
-            delegate?.setLoading(false)
-            delegate?.showScanFailed(message: "위치 인식 신뢰도가 낮아요.\n다시 한번 스캔해 주세요.")
-            delegate?.setLocateButtonVisible(true)
+    private func handleLocalizeV3Success(
+        response: SLAMLocalizeResponse,
+        capturedPoses: [simd_float4x4],
+        capturedImages: [UIImage],
+        requestStartedAt: TimeInterval?
+    ) {
+        isInitialLocalizeRequestInFlight = false
+        guard requestStartedAt == nil || requestStartedAt == initialLocalizationStartedAt else {
+            print("[Localize] stale response ignored")
+            return
+        }
+
+        guard response.confidence >= Self.localizeMinConfidence else {
+            if retryInitialLocalizationIfAllowed(reason: String(format: "confidence %.2f < %.2f", response.confidence, Self.localizeMinConfidence)) {
+                return
+            }
+            failInitialLocalization(message: "위치 인식 신뢰도가 낮아요.\n다시 한번 스캔해 주세요.")
             return
         }
 
         guard let _ = response.pose.toMatrix4x4(),
               let translation = response.pose.translation,
               let quat = response.pose.rotationQuaternion else {
-            delegate?.setLoading(false)
-            delegate?.showScanFailed(message: "위치 인식에 실패했어요.\n다시 한번 스캔해 주세요.")
-            delegate?.setLocateButtonVisible(true)
+            if retryInitialLocalizationIfAllowed(reason: "pose_missing") {
+                return
+            }
+            failInitialLocalization(message: "위치 인식에 실패했어요.\n다시 한번 스캔해 주세요.")
             return
         }
 
         // 서버가 매칭에 사용한 프레임의 AR pose 와 짝지어야 변환식이 정합.
         // matchedImageIndex 가 유효하면 그 인덱스, 아니면 마지막 프레임 fallback.
-        guard !capturedARPoses.isEmpty else {
-            delegate?.setLoading(false)
-            delegate?.showScanFailed(message: "위치 인식에 실패했어요.\n다시 한번 스캔해 주세요.")
-            delegate?.setLocateButtonVisible(true)
+        guard !capturedPoses.isEmpty else {
+            if retryInitialLocalizationIfAllowed(reason: "captured_poses_empty") {
+                return
+            }
+            failInitialLocalization(message: "위치 인식에 실패했어요.\n다시 한번 스캔해 주세요.")
             return
         }
         let arPoseIndex: Int = {
-            if let idx = response.matchedImageIndex, capturedARPoses.indices.contains(idx) {
+            if let idx = response.matchedImageIndex, capturedPoses.indices.contains(idx) {
                 return idx
             }
-            return capturedARPoses.count - 1
+            return capturedPoses.count - 1
         }()
-        matchedARPose = capturedARPoses[arPoseIndex]
-        print("[Localize] matchedImageIndex=\(response.matchedImageIndex.map(String.init) ?? "nil") → AR pose index=\(arPoseIndex)/\(capturedARPoses.count - 1)")
+        matchedARPose = capturedPoses[arPoseIndex]
+        print("[Localize] matchedImageIndex=\(response.matchedImageIndex.map(String.init) ?? "nil") → AR pose index=\(arPoseIndex)/\(capturedPoses.count - 1)")
 
         // 디버그 로깅 — drawPathFromSteps 시점까지 보관
         lastLocalizeResponse = response
         lastMatchedImageIndex = arPoseIndex
         lastMatchedImage = capturedImages.indices.contains(arPoseIndex) ? capturedImages[arPoseIndex] : nil
+        clearInitialLocalizationRetryWindow()
 
         let pose = Pose(
             x: Double(translation.x), y: Double(translation.y), z: Double(translation.z),
@@ -810,6 +654,12 @@ class ARNavigationLogic {
     /// LiDAR 지원 단말에서 WallCenteringController 시작 (idempotent).
     /// 첫 V3 측위 성공 또는 polygon 첫 fetch 시점에 호출.
     private func startWallCenteringIfNeeded() {
+        guard Self.wallCenteringEnabled else {
+            wallCenteringController?.stop()
+            wallCenteringController = nil
+            print("[Wall] disabled — controller 시작 생략")
+            return
+        }
         guard let arSession else { return }
         guard ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) else {
             print("[Wall] LiDAR 미지원 — controller 시작 생략")
@@ -1114,46 +964,14 @@ class ARNavigationLogic {
         }
     }
 
-    /// pathfinding 응답 steps 좌표 multi-query (또는 fallback 단일 query) 로 lookup 호출.
-    /// 받은 keyframe pack 으로 추적 측위 시작.
+    /// 로컬 feature lookup/tracking 제거됨. pathfinding 이후 UI 상태만 정리한다.
     private func fetchBundleForPath(steps: [PathStep], fallbackTranslation: simd_float3, fallbackFloorLevel: Int?) {
-        // 주기 재측위 정책 전환 — lookup 기반 추적(LightGlue) 폐기. 본 함수는 본문 보존하되 early return.
-        // 후속 UI 상태 직접 정리 (loading off + status update) — 호출자가 기대하던 상태로 복귀.
-        if !Self.useLightGlueMatcher {
-            print("[NetworkBundle] lookup disabled — 주기 재측위 정책 (early return)")
-            self.delegate?.showRouteCalculating(false)
-            self.delegate?.setLoading(false)
-            self.delegate?.updateStatus("\(self.destinationName) 방향으로 이동하세요.", color: .white)
-            return
-        }
-
-        // query 좌표 결정: steps 가 충분하면 그것, 아니면 사용자 좌표 1개
-        var queryPoints: [NetworkBundleProvider.QueryPoint] = []
-        if !steps.isEmpty {
-            for step in steps {
-                guard let pos = step.position else { continue }
-                queryPoints.append(NetworkBundleProvider.QueryPoint(
-                    floorLevel: step.floorLevel ?? (fallbackFloorLevel ?? 1),
-                    x: pos.x ?? 0, y: pos.y ?? 0, z: pos.z ?? 0
-                ))
-            }
-        }
-        if queryPoints.isEmpty {
-            queryPoints.append(NetworkBundleProvider.QueryPoint(
-                floorLevel: fallbackFloorLevel ?? 1,
-                x: Double(fallbackTranslation.x),
-                y: Double(fallbackTranslation.y),
-                z: Double(fallbackTranslation.z)
-            ))
-        }
-        // 새 lookup 트리거 시 다음 query 좌표 결정용 — pathfinding 응답 그대로 보관.
-        self.pathQueryPoints = queryPoints
-        self.consumedQueryPointIndex = 0
-
-        // lookup 호출 비활성화 — 측위/path 렌더링 까지만 진행, keyframe 추적 미실행.
-        print("[NetworkBundle] lookup 호출 SKIP (queries=\(queryPoints.count))")
+        _ = steps
+        _ = fallbackTranslation
+        _ = fallbackFloorLevel
         self.delegate?.showRouteCalculating(false)
         self.delegate?.setLoading(false)
+        self.delegate?.updateStatus("\(self.destinationName) 방향으로 이동하세요.", color: .white)
     }
 
     // MARK: - AR 경로 렌더링 (PathChevron 시스템 — drawPathFromSteps 가 직접 PathChevronController 호출)
@@ -1161,9 +979,8 @@ class ARNavigationLogic {
     // 이전 sphere + cylinder line 시각화는 PathChevron 시스템(바닥 ^ chevron, 2.5m 간격, sequential pulse)으로 대체.
     // 보조 헬퍼(simplifyXZ / rdpRecurse / perpendicularDistanceXZ / catmullRomSpline / lineSegmentNode /
     // createCheckpointNode / computeRemainingDistance) 는 본 PR 에서 제거.
-    // tracking 추적 모델(trackingKeyframeCandidates + checkpointNode placeholder)은 LightGlue 비활성 상태라 dead path 지만 보존.
 
-    // MARK: - 경로 진행 추적 (Phase 8 keyframe 단계 추적 모델로 대체 — dead path)
+    // MARK: - 경로 진행 추적 (PathChevron no-op compatibility)
     //
     // tickPathProgress / startPathProgressTracking / pathProgressTimer 는 PathChevron 시스템 도입 시 제거.
     // ViewController.viewWillDisappear 에서 호출하는 stopPathProgressTracking() 만 no-op 으로 보존.
@@ -1217,11 +1034,7 @@ class ARNavigationLogic {
            let tPos = triggerStep.position,
            let tx = tPos.x, let ty = tPos.y, let tz = tPos.z {
             let serverPos = simd_float3(Float(pose.x ?? 0), Float(pose.y ?? 0), Float(pose.z ?? 0))
-            let quat = simd_quatf(
-                ix: Float(pose.qx ?? 0), iy: Float(pose.qy ?? 0),
-                iz: Float(pose.qz ?? 0), r: Float(pose.qw ?? 1)
-            )
-            let input = CoordinateTransformer.Input(serverPosition: serverPos, serverQuaternion: quat, arCameraPose: arPose)
+            let input = routeTransformInput(serverPosition: serverPos, pose: pose, arPose: arPose)
             let tAR = CoordinateTransformer.transform(
                 serverPoint: simd_float3(Float(tx), Float(ty), Float(tz)),
                 input: input
@@ -1345,7 +1158,6 @@ class ARNavigationLogic {
 
         capturedImages = []
         capturedARPoses = []
-        capturedDepths = []
         lastCaptureTimestamp = nil
 
         captureTimer = Timer.scheduledTimer(withTimeInterval: captureInterval, repeats: true) { [weak self] _ in
@@ -1358,54 +1170,20 @@ class ARNavigationLogic {
         delegate?.updateMarkers([])
     }
 
-    // MARK: - Phase 8 추적 측위 cadence (A 트랙)
-
-    /// 추적 측위 시작 — V3 측위 + lookup 완료 후 호출. cadence 마다 background 측위.
-    func startTracking() {
-        guard Self.useLightGlueMatcher else {
-            print("[Tracking] 비활성 — LightGlue OFF (SuperPoint 단독 모드). V3 측위 + 정적 path/checkpoint 만 표시.")
-            return
-        }
-        guard let bundle = localizationBundle, !bundle.keyframes.isEmpty else {
-            print("[Tracking] start 실패 — bundle 없음 또는 빈 keyframes")
-            return
-        }
-        guard lightGlueMatcher != nil else {
-            print("[Tracking] start 실패 — lightGlueMatcher=nil")
-            return
-        }
-        guard superPointExtractor != nil else {
-            print("[Tracking] start 실패 — superPointExtractor=nil")
-            return
-        }
-        trackingTimer?.invalidate()
-        trackingTimer = Timer.scheduledTimer(withTimeInterval: trackingCadenceSec, repeats: true) { [weak self] _ in
-            self?.runTrackingTick()
-        }
-        print("[Tracking] 시작 — cadence=\(trackingCadenceSec)s, keyframes=\(bundle.keyframes.count)")
-    }
-
-    func stopTracking() {
-        trackingTimer?.invalidate()
-        trackingTimer = nil
-    }
-
     // MARK: - 주기 재측위
 
-    /// 사용자가 측위 진행 중 locate 버튼을 재탭했을 때 호출. 2m 이동 가드만 우회하고
-    /// 즉시 한 cadence 분량의 주기 측위를 발사. path/marker/state 는 그대로 유지되며
+    /// 사용자가 측위 진행 중 locate 버튼을 재탭했을 때 호출. 즉시 한 cadence 분량의 주기 측위를 발사.
+    /// path/marker/state 는 그대로 유지되며
     /// `runPeriodicRelocalizeTick()` 내부 blend 또는 hard-set 분기가 보정한다.
     /// in-flight / 층 전환 / 도착 / AR 세션 미준비 가드는 tick 내부에서 그대로 적용됨.
     private func forcePeriodicRelocalizeNow() {
         print("[PeriodicV3] force tick — locate 버튼 재진입 (resetForNewTrial 우회)")
-        // 2m 이동 가드 우회: 캐시 nil → tick 내부 "첫 cadence (캐시 nil) 는 강제 통과" 분기 재사용.
-        lastPeriodicRelocalizeCameraPos = nil
         // status 한 줄 토스트만 — 캡처 overlay / loading / progress phase 는 silent 유지.
         delegate?.updateStatus("위치를 다시 확인 중...", color: .white)
         runPeriodicRelocalizeTick()
     }
 
-    /// 초기 V3 측위 성공 직후 호출. cadence 마다 5장 캡처 → V3 호출 → blend.
+    /// 초기 V3 측위 성공 직후 호출. cadence 마다 1장 캡처 → V3 호출 → blend.
     /// 층 전환 / 도착 / 화면 dismiss / 새 trial 시 정지.
     private func startPeriodicRelocalize() {
         periodicRelocalizeTimer?.invalidate()
@@ -1424,7 +1202,6 @@ class ARNavigationLogic {
         periodicRelocalizeCaptureTimer = nil
         periodicCapturedImages = []
         periodicCapturedARPoses = []
-        periodicCapturedDepths = []
         isPeriodicRelocalizeInFlight = false
         lastPeriodicRelocalizeCameraPos = nil
         periodicCaptureStartTime = nil
@@ -1449,26 +1226,15 @@ class ARNavigationLogic {
             return
         }
 
-        // 이동 거리 가드 — 정지 상태(직전 발사 위치 대비 2m 미만) 면 skip.
-        // 첫 cadence (캐시 nil) 는 강제 통과 후 캐시 채움.
+        // 2초 고정 cadence. 이동 거리와 무관하게 매 tick 재측위 발사.
         let camCol = frame.camera.transform.columns.3
         let curCamPos = simd_float3(camCol.x, camCol.y, camCol.z)
-        if let lastPos = lastPeriodicRelocalizeCameraPos {
-            let dx = curCamPos.x - lastPos.x
-            let dz = curCamPos.z - lastPos.z
-            let dist = sqrt(dx * dx + dz * dz)
-            guard dist >= Self.periodicRelocalizeMinTravelM else {
-                print("[PeriodicV3] skip — 이동 \(String(format: "%.2f", dist))m < \(Self.periodicRelocalizeMinTravelM)m")
-                return
-            }
-        }
         lastPeriodicRelocalizeCameraPos = curCamPos
 
         isPeriodicRelocalizeInFlight = true
         wallCenteringController?.suspend()
         periodicCapturedImages = []
         periodicCapturedARPoses = []
-        periodicCapturedDepths = []
         periodicCaptureStartTime = Date().timeIntervalSince1970
 
         periodicRelocalizeCaptureTimer?.invalidate()
@@ -1489,7 +1255,6 @@ class ARNavigationLogic {
             periodicRelocalizeCaptureTimer = nil
             periodicCapturedImages.removeAll()
             periodicCapturedARPoses.removeAll()
-            periodicCapturedDepths.removeAll()
             periodicCaptureStartTime = nil
             isPeriodicRelocalizeInFlight = false
             wallCenteringController?.resume(resetCumulative: false)
@@ -1511,10 +1276,6 @@ class ARNavigationLogic {
 
         periodicCapturedImages.append(uiImage)
         periodicCapturedARPoses.append(frame.camera.transform)
-        if let depthPB = frame.sceneDepth?.depthMap,
-           let depthData = Self.depthMapData(from: depthPB) {
-            periodicCapturedDepths.append(depthData)
-        }
 
         if periodicCapturedImages.count >= periodicRelocalizeImageCount {
             periodicRelocalizeCaptureTimer?.invalidate()
@@ -1533,8 +1294,6 @@ class ARNavigationLogic {
 
         let images = periodicCapturedImages
         let poses = periodicCapturedARPoses
-        let depths = periodicCapturedDepths
-        let depthsForUpload: [Data]? = depths.isEmpty ? nil : depths
         // 자동 주기 재측위는 첫 측위 성공 후에만 발사되므로 localizedFloorId 가 항상 채워져 있어
         // 폴백 분기 도달 X — 단, 일관성/방어를 위해 수동 측위와 동일 패턴 유지.
         let floorIdHint: String? = {
@@ -1542,12 +1301,12 @@ class ARNavigationLogic {
             if let f = pendingTargetFloorId, !f.isEmpty { return f }
             return (userCurrentFloorId?.isEmpty == false) ? userCurrentFloorId : nil
         }()
-        print("[PeriodicV3] V3 측위 호출 — images=\(images.count) depths=\(depths.count)")
+        print("[PeriodicV3] V3 측위 호출 — images=\(images.count) depths=0")
 
         NetworkManager.shared.localizeV3(
             buildingId: buildingId,
             images: images,
-            depths: depthsForUpload,
+            depths: nil,
             mapId: nil,
             floorId: floorIdHint
         ) { [weak self] result in
@@ -1569,7 +1328,7 @@ class ARNavigationLogic {
     /// - `localizedPose`: 큰 변화는 hard-set, 그 외는 기존 ↔ 새 응답 사이 `blendAlpha` 로 lerp (translation) + slerp (quaternion).
     /// - `matchedARPose`: `localizedPose` 와 같은 alpha 로 캡처 시점 ARFrame pose 를 향해 보정.
     /// - 다른 층 응답이면 무시 (가드).
-    /// - confidence / numMatches / 회전 변화 / ARKit 이동량 대비 서버 이동량 가드로 wrong-match 위험 응답 무시.
+    /// - confidence 0.8 미만 응답만 무시. 나머지 quality guard 는 디버깅 중 비활성.
     /// - reject 케이스도 디버그 dump (사유 식별용) — `dumpPeriodicRelocalizeReject` 호출.
     private func handlePeriodicRelocalizeSuccess(response: SLAMLocalizeResponse, capturedPoses: [simd_float4x4], capturedImages: [UIImage]) {
         defer { self.isPeriodicRelocalizeInFlight = false }
@@ -1588,20 +1347,6 @@ class ARNavigationLogic {
                 prevLocalizedPose: prevLocalizedPoseSnapshot,
                 prevMatchedARPose: prevMatchedARPoseSnapshot,
                 reason: "confidence_below_threshold"
-            )
-            return
-        }
-
-        let numMatches = response.numMatches ?? 0
-        guard numMatches >= periodicRelocalizeMinMatches else {
-            print("[PeriodicV3] numMatches \(numMatches) < \(periodicRelocalizeMinMatches) — 결과 무시")
-            self.dumpPeriodicRelocalizeReject(
-                response: response,
-                capturedImages: capturedImages,
-                capturedPoses: capturedPoses,
-                prevLocalizedPose: prevLocalizedPoseSnapshot,
-                prevMatchedARPose: prevMatchedARPoseSnapshot,
-                reason: "num_matches_below_threshold"
             )
             return
         }
@@ -1690,48 +1435,6 @@ class ARNavigationLogic {
         let dzPre = newTranslation.z - prevTranslation.z
         let deltaTranslationM = sqrt(dxPre*dxPre + dyPre*dyPre + dzPre*dzPre)
         let prevQuat = simd_quatf(ix: Float(pqx), iy: Float(pqy), iz: Float(pqz), r: Float(pqw))
-        let deltaRotationDeg = Self.rotationDeltaDegrees(from: prevQuat, to: quat)
-
-        guard deltaRotationDeg <= periodicRelocalizeMaxRotationDeltaDeg else {
-            print(String(format: "[PeriodicV3] rotation delta %.1f° > %.1f° — 결과 무시",
-                         deltaRotationDeg, periodicRelocalizeMaxRotationDeltaDeg))
-            self.dumpPeriodicRelocalizeReject(
-                response: response,
-                capturedImages: capturedImages,
-                capturedPoses: capturedPoses,
-                prevLocalizedPose: prevLocalizedPoseSnapshot,
-                prevMatchedARPose: prevMatchedARPoseSnapshot,
-                reason: "rotation_delta_above_threshold"
-            )
-            return
-        }
-
-        if let prevMatchedARPoseSnapshot {
-            let prevAR = simd_float3(prevMatchedARPoseSnapshot.columns.3.x,
-                                     prevMatchedARPoseSnapshot.columns.3.y,
-                                     prevMatchedARPoseSnapshot.columns.3.z)
-            let newAR = simd_float3(newMatchedARPose.columns.3.x,
-                                    newMatchedARPose.columns.3.y,
-                                    newMatchedARPose.columns.3.z)
-            let arDeltaM = simd_distance(prevAR, newAR)
-            let gap = deltaTranslationM - arDeltaM
-            let ratio = deltaTranslationM / max(arDeltaM, 0.25)
-            if gap > periodicRelocalizeMaxServerARDistanceGapM ||
-                ratio > periodicRelocalizeMaxServerARDistanceRatio {
-                print(String(format: "[PeriodicV3] server/AR delta mismatch — server=%.2fm ar=%.2fm gap=%.2fm ratio=%.2f. 결과 무시",
-                             deltaTranslationM, arDeltaM, gap, ratio))
-                self.dumpPeriodicRelocalizeReject(
-                    response: response,
-                    capturedImages: capturedImages,
-                    capturedPoses: capturedPoses,
-                    prevLocalizedPose: prevLocalizedPoseSnapshot,
-                    prevMatchedARPose: prevMatchedARPoseSnapshot,
-                    reason: "server_ar_delta_mismatch"
-                )
-                return
-            }
-        }
-
         let useHardSet = deltaTranslationM > periodicRelocalizeHardSetThresholdM
         let appliedAlpha: Float = useHardSet ? 1.0 : periodicRelocalizeBlendAlpha
 
@@ -1812,7 +1515,7 @@ class ARNavigationLogic {
         blendedPose: Pose?,
         alpha: Float
     ) {
-        // step 좌표 → (pos, quat) 입력으로 변환 헬퍼
+        // step 좌표 → CoordinateTransformer 행렬 보정 적용
         func computeTransform(serverPos: simd_float3, serverQuat: simd_quatf) -> [(Int, simd_float3)] {
             let input = CoordinateTransformer.Input(
                 serverPosition: serverPos,
@@ -2012,265 +1715,42 @@ class ARNavigationLogic {
         LocalizeDebugLogger.dumpPeriodic(snapshot)
     }
 
-    private func runTrackingTick() {
-        guard !isTrackingTickInFlight else {
-            return
-        }
-        guard let frame = arSession?.currentFrame,
-              let bundle = localizationBundle,
-              let extractor = superPointExtractor,
-              let engine = lightGlueMatcher else { return }
-        // 후보 비어있으면 skip (setupTrackingCandidates 미호출 또는 직후 reset)
-        guard !trackingKeyframeCandidates.isEmpty else { return }
-
-        let arPoseAtCapture = frame.camera.transform
-        let pixelBuffer = frame.capturedImage
-        let intrinsics = frame.camera.intrinsics
-        let timestamp = frame.timestamp
-        let deviceIsLandscape = UIDevice.current.orientation.isLandscape
-        let orientation: InputOrientation = deviceIsLandscape ? .landscape : .portrait
-
-        // tick 시점 후보 snapshot — background 큐에서 매칭만 (PnP 폐기)
-        let candidatesSnapshot = trackingKeyframeCandidates
-        let intrinsicsSnapshot = bundle.manifest.intrinsics
-
-        isTrackingTickInFlight = true
-        let bundleSnapshot = bundle
-        print("[Tick] 시작 — candidates=\(candidatesSnapshot.count)")
-        trackingQueue.async { [weak self] in
-            guard let self = self else { return }
-            let queryFrame = extractor.extract(
-                image: pixelBuffer,
-                intrinsics: intrinsics,
-                timestamp: timestamp,
-                orientation: orientation
-            )
-            print("[Tick] SuperPoint 추출 완료 — keypoints=\(queryFrame.keypoints.count)")
-            var matchErrors = 0
-            var allKfData: [(idx: Int, count: Int, matches: [LightGlueMatcherEngine.Match])] = []
-            // 발열 제어: prefix drop 모델상 사용자는 candidates 앞쪽 근처 → topK 만 매칭.
-            let matchLimit = min(self.trackingMatchTopK, candidatesSnapshot.count)
-            for idx in 0..<matchLimit {
-                let kf = candidatesSnapshot[idx]
-                guard !kf.keypoints.isEmpty else { continue }
-                do {
-                    let m = try engine.match(query: queryFrame, targetKeyframe: kf, targetIntrinsics: intrinsicsSnapshot)
-                    allKfData.append((idx, m.count, m))
-                } catch {
-                    matchErrors += 1
-                    if matchErrors <= 1 { print("[Tick] LightGlue 실패 kf=\(idx): \(error)") }
-                }
-            }
-            let perKfMatches = allKfData.map { (idx: $0.idx, matched: $0.count) }
-            let summary = perKfMatches.map { "\($0.idx):\($0.matched)" }.joined(separator: ",")
-            print("[Tick] LightGlue 결과 — kf매칭=\(perKfMatches.count)/\(candidatesSnapshot.count) [\(summary)] errors=\(matchErrors)")
-            guard let best = perKfMatches.max(by: { $0.matched < $1.matched }) else {
-                DispatchQueue.main.async {
-                    print("[Tick] best 없음 — 후보 유지")
-                    self.isTrackingTickInFlight = false
-                }
-                return
-            }
-
-            // PnP 보정 — V3 측위 quat 오차 + ARKit drift 누적 정정. 매 tick 적용.
-            var pnpRefinement: PoseEstimate? = nil
-            let bestRaw = allKfData.first { $0.idx == best.idx }?.matches ?? []
-            let bestKf = candidatesSnapshot[best.idx]
-            let pairs = MatchedPointExtractor.extract(
-                lightGlueMatches: bestRaw,
-                queryKeypoints: queryFrame.keypoints,
-                bundleKeyframe: bestKf
-            )
-            if pairs.count >= self.pnpMinPairs {
-                let mIntr = bundleSnapshot.manifest.intrinsics
-                let K = simd_float3x3(rows: [
-                    SIMD3<Float>(Float(mIntr.fx), 0, Float(mIntr.cx)),
-                    SIMD3<Float>(0, Float(mIntr.fy), Float(mIntr.cy)),
-                    SIMD3<Float>(0, 0, 1),
-                ])
-                if let solved = self.pnpSolver.solve(
-                    objectPoints: pairs.map { $0.worldPoint },
-                    imagePoints: pairs.map { $0.imagePoint },
-                    intrinsics: K
-                ), solved.reprojectionError < 30 {
-                    pnpRefinement = solved
-                    print(String(format: "[Tick] PnP 보정 성공 — pairs=%d reproj=%.2fpx", pairs.count, solved.reprojectionError))
-                } else {
-                    print("[Tick] PnP fail (pairs=\(pairs.count) — reproj 초과 또는 solve 실패)")
-                }
-            } else {
-                print("[Tick] PnP skip — pairs=\(pairs.count) < \(self.pnpMinPairs)")
-            }
-
-            DispatchQueue.main.async {
-                print("[Tick] best kf=\(best.idx) matched=\(best.matched) → prefix drop")
-                if let pnp = pnpRefinement {
-                    self.applyPnPRefinement(pose: pnp, arPose: arPoseAtCapture)
-                }
-                self.handleTrackingMatchResult(
-                    bestIdx: best.idx,
-                    bestMatched: best.matched,
-                    perKfMatches: perKfMatches,
-                    arPoseAtCapture: arPoseAtCapture
-                )
-                self.isTrackingTickInFlight = false
-            }
-        }
+    private func arObjectPosition(from arPoint: simd_float3, arPose: simd_float4x4, yOffset: Float = 0) -> simd_float3 {
+        guard Self.arObjectFloorYCorrectionEnabled else { return arPoint }
+        let floorY = arPose.columns.3.y - 1.7
+        return simd_float3(arPoint.x, floorY + yOffset, arPoint.z)
     }
 
-    /// PnP 결과로 localizedPose / matchedARPose 갱신 + path / checkpoint 재렌더.
-    /// PoseEstimate.rotation 은 world→camera (W2C). server pose 응답 형식과 동일 convention 이라
-    /// quaternion 그대로 qx/qy/qz/qw 로. translation 은 -R^T t_W2C 로 camera position in world.
-    private func applyPnPRefinement(pose: PoseEstimate, arPose: simd_float4x4) {
-        let R_W2C = pose.rotation
-        let t_W2C = pose.translation
-        let R_C2W = R_W2C.transpose
-        let t_W = -(R_C2W * t_W2C)
-        let q_W2C = simd_quatf(R_W2C)
-
-        self.localizedPose = Pose(
-            x: Double(t_W.x), y: Double(t_W.y), z: Double(t_W.z),
-            qx: Double(q_W2C.imag.x), qy: Double(q_W2C.imag.y),
-            qz: Double(q_W2C.imag.z), qw: Double(q_W2C.real)
-        )
-        self.matchedARPose = arPose
-        print(String(format: "[PnP] refined → t_W=(%.2f,%.2f,%.2f) reproj=%.2fpx", t_W.x, t_W.y, t_W.z, pose.reprojectionError))
-
-        // 보정된 pose 로 path / checkpoint 재렌더 — 보정 모드: 진행 상태 유지
-        self.drawPathFromSteps(self.lastPathSteps, isRelocalizeRefresh: true)
-        self.refreshFloorNavigationMap(routeSteps: self.lastPathSteps, currentFrame: arSession?.currentFrame, isRelocalizeRefresh: true)
-        self.updateCheckpointNode()
+    private func arObjectFloorY(arPose: simd_float4x4) -> Float {
+        if Self.arObjectFloorYCorrectionEnabled {
+            return arPose.columns.3.y - 1.7
+        }
+        return arPose.columns.3.y
     }
 
-    /// runTrackingTick 의 main 큐 후속 처리. PnP 없이 best keyframe 까지 prefix drop +
-    /// checkpoint 갱신 + localizedPose 갱신 + 도착 판정.
-    private func handleTrackingMatchResult(
-        bestIdx: Int,
-        bestMatched: Int,
-        perKfMatches: [(idx: Int, matched: Int)],
-        arPoseAtCapture: simd_float4x4
-    ) {
-        // "지워나감" — best 까지 prefix drop. snapshot 인덱스(idx)는 매칭 시점 candidatesSnapshot 기준.
-        // 본 main 큐 도달 시점에 trackingKeyframeCandidates 가 다른 흐름으로 변경됐을 가능성 — count 가드.
-        guard bestIdx < trackingKeyframeCandidates.count else {
-            return
-        }
-        trackingKeyframeCandidates = Array(trackingKeyframeCandidates[bestIdx...])
-        lastBestKeyframeIndex = bestIdx
-        _ = arPoseAtCapture  // 매 tick 변환 갱신 폐기 — checkpointNode 는 V3 측위 시점에 한 번 고정.
-
-        // 후보 1개로 줄었으면 새 lookup 트리거 (현재 keyframe 영역 모두 통과한 상태)
-        if trackingKeyframeCandidates.count <= 1 {
-            triggerNewLookup()
-        }
-
-        // 도착 판정 — 후보 1개 이하 + query 좌표 모두 소비 + 카메라 ↔ checkpoint XZ 거리 < 임계
-        if trackingKeyframeCandidates.count <= 1,
-           consumedQueryPointIndex >= max(pathQueryPoints.count - 1, 0),
-           let frame = arSession?.currentFrame,
-           let checkpoint = checkpointNode {
-            let cam = frame.camera.transform.columns.3
-            let dx = cam.x - checkpoint.position.x
-            let dz = cam.z - checkpoint.position.z
-            let dist = sqrt(dx * dx + dz * dz)
-            if dist < trackingArrivalThresholdM, !hasNotifiedArrival {
-                hasNotifiedArrival = true
-                stopTracking()
-                delegate?.showArrivalNotification()
-            }
-        }
-    }
-
-    /// trackingKeyframeCandidates 를 진행 방향 정렬. 인덱스 0 = 시작쪽(목적지에서 먼 점),
-    /// 마지막 인덱스 = 목적지쪽(가장 가까운 점). 사용자가 진행할수록 prefix drop.
-    private func setupTrackingCandidates(bundle: LocalizationBundle) {
-        let goalVec = simd_float3(
-            Float(self.goal.x),
-            Float(self.goal.y),
-            Float(self.goal.z ?? 0)
-        )
-        let sorted = bundle.keyframes.sorted { (a, b) -> Bool in
-            let da = distanceToGoal(kf: a, goal: goalVec)
-            let db = distanceToGoal(kf: b, goal: goalVec)
-            return da > db  // 거리 내림차순 — 인덱스 0 이 가장 멀고(시작쪽), 마지막이 가장 가까움(목적지쪽)
-        }
-        trackingKeyframeCandidates = sorted
-        lastBestKeyframeIndex = nil
-        updateCheckpointNode()
-        // AR 마커 초기 표시 지연 방지 — 후보 정렬 직후 1회 발신.
-        // 다음 1Hz processARFrame tick 까지 기다리지 않고 첫 마커가 즉시 등장하도록.
-        if let frame = arSession?.currentFrame {
-            let cam = simd_float3(
-                frame.camera.transform.columns.3.x,
-                frame.camera.transform.columns.3.y,
-                frame.camera.transform.columns.3.z
-            )
-            let markers = makeActiveMarkerList(cameraPos: cam)
-            delegate?.updateMarkers(markers)
-        }
-    }
-
-    /// keyframe pose4x4 마지막 열 → simd_float3, goal 과 거리 계산.
-    private func distanceToGoal(kf: BundleKeyframe, goal: simd_float3) -> Float {
-        let kfTr = kf.pose4x4
-        let kfPos = simd_float3(
-            Float(kfTr[0][3]),
-            Float(kfTr[1][3]),
-            Float(kfTr[2][3])
-        )
-        return simd_distance(kfPos, goal)
-    }
-
-    /// 단일 흰색 원형 바닥 마커 갱신 → 시각 노드는 ARMarkerController 로 이관(다이아몬드 마커가 대체).
-    /// 좌표 계산 로직만 보존 (도착 판정이 checkpointNode.position 을 참조하므로 placeholder 노드에 위치만 기록).
-    /// 시각 렌더링(흰색 원형 geometry, scene.rootNode.addChildNode) 은 무력화.
-    private func updateCheckpointNode() {
-        guard let lastKf = trackingKeyframeCandidates.last,
-              let arPose = matchedARPose,
-              let pose = localizedPose else { return }
-
-        let serverPos = simd_float3(
-            Float(pose.x ?? 0),
-            Float(pose.y ?? 0),
-            Float(pose.z ?? 0)
-        )
+    private func routeTransformInput(
+        serverPosition: simd_float3,
+        pose: Pose,
+        arPose: simd_float4x4
+    ) -> CoordinateTransformer.Input {
         let quat = simd_quatf(
             ix: Float(pose.qx ?? 0),
             iy: Float(pose.qy ?? 0),
             iz: Float(pose.qz ?? 0),
             r: Float(pose.qw ?? 1)
         )
-        let input = CoordinateTransformer.Input(
-            serverPosition: serverPos,
+        return CoordinateTransformer.Input(
+            serverPosition: serverPosition,
             serverQuaternion: quat,
             arCameraPose: arPose
         )
-        let kfTr = lastKf.pose4x4
-        let kfPos = simd_float3(
-            Float(kfTr[0][3]),
-            Float(kfTr[1][3]),
-            Float(kfTr[2][3])
-        )
-        let arPos = CoordinateTransformer.transform(serverPoint: kfPos, input: input)
-
-        // 카메라 높이 → 바닥 레벨 추정 (drawPathNodes 동일 패턴)
-        let cameraY = arPose.columns.3.y
-        let floorY = cameraY - 1.7
-        let placement = simd_float3(arPos.x, floorY, arPos.z)
-
-        // placeholder 노드 — scene 에 추가하지 않음. arrival 판정에서 position 만 참조.
-        if let node = checkpointNode {
-            node.position = SCNVector3(placement.x, placement.y, placement.z)
-        } else {
-            let node = SCNNode()
-            node.name = "checkpointPositionPlaceholder"
-            node.position = SCNVector3(placement.x, placement.y, placement.z)
-            checkpointNode = node
-            // 의도적으로 scene?.rootNode.addChildNode(node) 미수행 — 시각 표현은 ARMarkerController 가 담당.
-        }
     }
 
-    /// pathfinding steps[].position 들을 server world → AR world 변환 후 PathChevronController 로 시각화.
+    private func pathFloorY(arPose: simd_float4x4) -> Float {
+        arPose.columns.3.y
+    }
+
+    /// pathfinding steps[].position 들을 CoordinateTransformer 행렬 보정 후 PathChevronController 로 시각화.
     /// V3 측위 + lookup 직후 1회 호출. 매 tick 갱신 X (단, PnP 보정 시 재호출됨 — cameraPos 기준 spawn cursor 결정).
     /// - Parameter isRelocalizeRefresh: 주기 재측위/PnP 보정으로 인한 재렌더 여부. true 면 currentStepIndex / turn arrow / marker
     ///   초기화 단계를 건너뛰어 깜빡임을 방지한다. 다음 1Hz tick 에서 자연스럽게 재산정된다.
@@ -2282,21 +1762,12 @@ class ARNavigationLogic {
             let pStr = s.position.map { p in "(\(p.x ?? -999),\(p.y ?? -999))" } ?? "nil"
             print("[NAV]  [\(i)] floor=\(s.floorLevel ?? -1) pos=\(pStr) kind=\(kind) instruction=\"\(s.instruction ?? "")\"")
         }
-        // 구 path 노드(sphere/line) 잔재 제거 — Phase 8 호환성 위해 pathNodes 참조 보존.
-        pathNodes.forEach { $0.removeFromParentNode() }
-        pathNodes.removeAll()
-
         guard let arPose = matchedARPose, let pose = localizedPose else { return }
 
         let serverPos = simd_float3(Float(pose.x ?? 0), Float(pose.y ?? 0), Float(pose.z ?? 0))
-        let quat = simd_quatf(
-            ix: Float(pose.qx ?? 0), iy: Float(pose.qy ?? 0),
-            iz: Float(pose.qz ?? 0), r: Float(pose.qw ?? 1)
-        )
-        let input = CoordinateTransformer.Input(
-            serverPosition: serverPos, serverQuaternion: quat, arCameraPose: arPose
-        )
-        let floorY = arPose.columns.3.y - 1.7
+        let input = routeTransformInput(serverPosition: serverPos, pose: pose, arPose: arPose)
+        let floorY = pathFloorY(arPose: arPose)
+        print("[PathTransform] using CoordinateTransformer serverOrigin=\(serverPos)")
 
         // 현재 측위된 floor 의 step 만 필터해서 chevron 분포. 층 전환 step 은 별도 모달이 담당.
         let curFloor = localizedFloorLevel
@@ -2307,11 +1778,10 @@ class ARNavigationLogic {
             }
             guard let pos = step.position,
                   let x = pos.x, let y = pos.y, let z = pos.z else { return nil }
-            let p = CoordinateTransformer.transform(
+            return CoordinateTransformer.transform(
                 serverPoint: simd_float3(Float(x), Float(y), Float(z)),
                 input: input
             )
-            return simd_float3(p.x, floorY, p.z)
         }
         guard filteredARPoints.count >= 2 else {
             pathChevronController.clear()
@@ -2330,8 +1800,10 @@ class ARNavigationLogic {
         if let lastStep = steps.last, let p = lastStep.position,
            let lx = p.x, let ly = p.y, let lz = p.z {
             let serverDest = simd_float3(Float(lx), Float(ly), Float(lz))
-            let arDest = CoordinateTransformer.transform(serverPoint: serverDest, input: input)
-            destinationARPosition = simd_float3(arDest.x, floorY, arDest.z)
+            destinationARPosition = CoordinateTransformer.transform(
+                serverPoint: serverDest,
+                input: input
+            )
             print("[Arrival] destinationARPosition = \(destinationARPosition!) (threshold=\(arrivalThreshold)m)")
         }
 
@@ -2365,15 +1837,9 @@ class ARNavigationLogic {
             return
         }
 
-        // drawPathFromSteps 와 동일한 변환식 적용 (Y 는 floorY 가 아닌 변환된 그대로)
+        // drawPathFromSteps 와 동일한 CoordinateTransformer 행렬 보정 적용.
         let serverPos = simd_float3(Float(pose.x ?? 0), Float(pose.y ?? 0), Float(pose.z ?? 0))
-        let quat = simd_quatf(
-            ix: Float(pose.qx ?? 0), iy: Float(pose.qy ?? 0),
-            iz: Float(pose.qz ?? 0), r: Float(pose.qw ?? 1)
-        )
-        let input = CoordinateTransformer.Input(
-            serverPosition: serverPos, serverQuaternion: quat, arCameraPose: arPose
-        )
+        let input = routeTransformInput(serverPosition: serverPos, pose: pose, arPose: arPose)
         let transformed: [(stepNumber: Int, ar: simd_float3)] = rawSteps.map { s in
             let ar = CoordinateTransformer.transform(
                 serverPoint: simd_float3(Float(s.position.x), Float(s.position.y), Float(s.position.z)),
@@ -2395,50 +1861,6 @@ class ARNavigationLogic {
             transformedSteps: transformed
         )
         LocalizeDebugLogger.dump(snapshot)
-    }
-
-    /// 후보 1개 이하 도달 시 — 다음 query 좌표(또는 목적지) 로 새 lookup. 결과로 후보 갱신.
-    private func triggerNewLookup() {
-        // 주기 재측위 정책 전환 — lookup 기반 추적(LightGlue) 폐기. 본 함수는 본문 보존하되 early return.
-        if !Self.useLightGlueMatcher {
-            print("[NetworkBundle] triggerNewLookup disabled — 주기 재측위 정책 (early return)")
-            return
-        }
-
-        consumedQueryPointIndex += 1
-        let nextQueryPoint: NetworkBundleProvider.QueryPoint
-        if consumedQueryPointIndex < pathQueryPoints.count {
-            nextQueryPoint = pathQueryPoints[consumedQueryPointIndex]
-        } else {
-            nextQueryPoint = NetworkBundleProvider.QueryPoint(
-                floorLevel: localizedFloorLevel ?? 1,
-                x: self.goal.x,
-                y: self.goal.y,
-                z: self.goal.z ?? 0
-            )
-        }
-        let provider = NetworkBundleProvider(
-            buildingId: self.buildingId,
-            queryPoints: [nextQueryPoint],
-            radiusM: 5.0,
-            maxKeyframesPerQuery: 5
-        )
-        self.networkBundleProvider = provider
-        print("[NetworkBundle] new lookup (consumed=\(consumedQueryPointIndex)/\(pathQueryPoints.count))")
-        provider.fetch { [weak self] result in
-            guard let self = self else { return }
-            switch result {
-            case .success(let bundle):
-                self.localizationBundle = bundle
-                self.keyframeDescriptorCache = bundle.keyframes.map {
-                    Data(base64Encoded: $0.descriptorsB64) ?? Data()
-                }
-                self.setupTrackingCandidates(bundle: bundle)
-                print("[NetworkBundle] new keyframes=\(bundle.keyframes.count)")
-            case .failure(let err):
-                print("[NetworkBundle] new lookup 실패: \(err) — 기존 후보 유지")
-            }
-        }
     }
 
     // MARK: - Phase 6 UI 모델
@@ -2527,7 +1949,7 @@ class ARNavigationLogic {
     /// 5m 이내 turn step 진입 시 AR 공간에 띄울 3D 화살표 vm.
     /// `currentStepIndex` 부터 마지막 step 까지 첫 turn(좌/우/살짝좌/살짝우/유턴) 을 검색,
     /// 카메라 ↔ turn step XZ 거리 ≤ 5m 일 때만 vm 생성. 그 외엔 nil 반환.
-    /// arPosition Y 는 floorY + 1m (사용자 시야 가까이).
+    /// arPosition Y 보정은 arObjectFloorYCorrectionEnabled=false 에서 비활성.
     private func makeTurnArrowViewModel(cameraPos: simd_float3?) -> TurnArrowViewModel? {
         guard let cam = cameraPos,
               let arPose = matchedARPose,
@@ -2535,13 +1957,7 @@ class ARNavigationLogic {
         guard !lastPathSteps.isEmpty else { return nil }
 
         let serverPos = simd_float3(Float(pose.x ?? 0), Float(pose.y ?? 0), Float(pose.z ?? 0))
-        let quat = simd_quatf(
-            ix: Float(pose.qx ?? 0), iy: Float(pose.qy ?? 0),
-            iz: Float(pose.qz ?? 0), r: Float(pose.qw ?? 1)
-        )
-        let input = CoordinateTransformer.Input(
-            serverPosition: serverPos, serverQuaternion: quat, arCameraPose: arPose
-        )
+        let input = routeTransformInput(serverPosition: serverPos, pose: pose, arPose: arPose)
 
         let lastIdx = lastPathSteps.count - 1
         let startIdx = max(0, min(currentStepIndex, lastIdx))
@@ -2570,8 +1986,7 @@ class ARNavigationLogic {
             let distXZ = Double(sqrt(dx * dx + dz * dz))
             if distXZ > Self.turnArrowLookaheadM { return nil }
 
-            let floorY = arPose.columns.3.y - 1.7
-            let arPosition = simd_float3(arPoint.x, floorY + 1.0, arPoint.z)
+            let arPosition = arObjectPosition(from: arPoint, arPose: arPose, yOffset: 1.0)
             return TurnArrowViewModel(
                 direction: direction,
                 kind: arrowKind,
@@ -2600,16 +2015,7 @@ class ARNavigationLogic {
         guard !lastPathSteps.isEmpty else { return [] }
 
         let serverPos = simd_float3(Float(pose.x ?? 0), Float(pose.y ?? 0), Float(pose.z ?? 0))
-        let quat = simd_quatf(
-            ix: Float(pose.qx ?? 0), iy: Float(pose.qy ?? 0),
-            iz: Float(pose.qz ?? 0), r: Float(pose.qw ?? 1)
-        )
-        let input = CoordinateTransformer.Input(
-            serverPosition: serverPos, serverQuaternion: quat, arCameraPose: arPose
-        )
-        let floorY = arPose.columns.3.y - 1.7
-        let markerY = floorY + 1.0
-
+        let input = routeTransformInput(serverPosition: serverPos, pose: pose, arPose: arPose)
         // 타겟 step 선정: currentStepIndex 그대로 시작. straight/unknown 이면 lookahead.
         // lookahead 는 turn 너머에 stairs/elevator/arrive 가 있을 때를 위해 turn 에 거리 가드(≤7m) 를 둔다.
         //  - turn 이 7m 이내: 즉시 break (사용자가 곧 회전 → turn 마커 우선)
@@ -2672,7 +2078,7 @@ class ARNavigationLogic {
         }
         let serverPoint = simd_float3(Float(sx), Float(sy), Float(sz))
         let arPoint = CoordinateTransformer.transform(serverPoint: serverPoint, input: input)
-        let worldPos = simd_float3(arPoint.x, markerY, arPoint.z)
+        let worldPos = arObjectPosition(from: arPoint, arPose: arPose, yOffset: 1.0)
 
         // turn 분기에서 nextTurn ↔ distance 임계 판정용 카메라 ↔ 타겟 XZ 거리.
         let dx = cameraPos.x - worldPos.x
@@ -2733,13 +2139,7 @@ class ARNavigationLogic {
         let xform: CoordinateTransformer.Input? = {
             guard cameraPos != nil, let arPose = matchedARPose, let pose = localizedPose else { return nil }
             let serverPos = simd_float3(Float(pose.x ?? 0), Float(pose.y ?? 0), Float(pose.z ?? 0))
-            let quat = simd_quatf(
-                ix: Float(pose.qx ?? 0), iy: Float(pose.qy ?? 0),
-                iz: Float(pose.qz ?? 0), r: Float(pose.qw ?? 1)
-            )
-            return CoordinateTransformer.Input(
-                serverPosition: serverPos, serverQuaternion: quat, arCameraPose: arPose
-            )
+            return routeTransformInput(serverPosition: serverPos, pose: pose, arPose: arPose)
         }()
 
         func action(at i: Int) -> NavigationActionKind {
@@ -2854,13 +2254,7 @@ class ARNavigationLogic {
         guard let arPose = matchedARPose, let pose = localizedPose else { return }
 
         let serverPos = simd_float3(Float(pose.x ?? 0), Float(pose.y ?? 0), Float(pose.z ?? 0))
-        let quat = simd_quatf(
-            ix: Float(pose.qx ?? 0), iy: Float(pose.qy ?? 0),
-            iz: Float(pose.qz ?? 0), r: Float(pose.qw ?? 1)
-        )
-        let input = CoordinateTransformer.Input(
-            serverPosition: serverPos, serverQuaternion: quat, arCameraPose: arPose
-        )
+        let input = routeTransformInput(serverPosition: serverPos, pose: pose, arPose: arPose)
 
         // ARMarkerController.resolveKind 의 3m passed 임계와 정합 — controller 가 마커를 fadeOut
         // 시킨 시점에 logic 도 즉시 step 진행시켜 다음 turn step 의 ARMarkerNode 후보가
@@ -2902,7 +2296,7 @@ class ARNavigationLogic {
         }
     }
 
-    // MARK: - 목적지 3D 핀 마커 (Phase 8 단일 checkpointNode 로 대체 — createDestinationPin 폐기)
+    // MARK: - 목적지 3D 핀 마커 (PathChevron/marker controller 사용)
 
     // MARK: - 목적지 도착 감지
 
@@ -3011,6 +2405,10 @@ class ARNavigationLogic {
 
 extension ARNavigationLogic: WallCenteringControllerDelegate {
     func wallCenteringDidApplyShift(_ shift: simd_float3) {
+        guard Self.wallCenteringEnabled else {
+            print("[Wall] disabled — shift 무시")
+            return
+        }
         // setWorldOrigin(relativeTransform: T) — 새 world = T^-1 * 옛 world.
         // 캐시한 matchedARPose 는 옛 world 좌표 → -shift translation 적용.
         guard let pose = self.matchedARPose else { return }
