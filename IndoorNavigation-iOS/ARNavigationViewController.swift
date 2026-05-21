@@ -1714,6 +1714,9 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
     private let markerController = ARMarkerController()
 
     private var logic: ARNavigationLogic!
+    private static let pathAlignmentTapEnabled = false
+    private var retapGesture: UITapGestureRecognizer?
+    private var pathAlignmentTapGesture: UITapGestureRecognizer?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -1757,6 +1760,9 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
 
         // Phase 8: 화면 더블탭 → 측위 재시작 (무한 테스트용)
         setupRetapGestureForTesting()
+        if Self.pathAlignmentTapEnabled {
+            setupPathAlignmentGesture()
+        }
 
         // Phase 6: 닫기 / 재측정 버튼이 scanningOverlay·floorTransitionOverlay 등에 가려지지 않도록 항상 최상단으로.
         // Phase 6 후속: nav 카드·closeButton 모두 self.view 직속 좌·우 상단 배치.
@@ -1778,10 +1784,53 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
         let tap = UITapGestureRecognizer(target: self, action: #selector(onSceneRetapped))
         tap.numberOfTapsRequired = 2
         sceneView.addGestureRecognizer(tap)
+        retapGesture = tap
     }
 
     @objc private func onSceneRetapped() {
         logic.startLocalizationFlow()
+    }
+
+    /// 화면 단일 탭 지점을 AR raycast 해서 "현재 카메라 → 다음 step" 방향에 경로를 맞춘다.
+    private func setupPathAlignmentGesture() {
+        let tap = UITapGestureRecognizer(target: self, action: #selector(onPathAlignmentTapped(_:)))
+        tap.numberOfTapsRequired = 1
+        if let retapGesture = retapGesture {
+            tap.require(toFail: retapGesture)
+        }
+        sceneView.addGestureRecognizer(tap)
+        pathAlignmentTapGesture = tap
+    }
+
+    @objc private func onPathAlignmentTapped(_ gesture: UITapGestureRecognizer) {
+        guard gesture.state == .ended else { return }
+        let point = gesture.location(in: sceneView)
+        guard let hitPoint = raycastWorldPoint(from: point) else {
+            updateStatus("경로 보정 실패: raycast 없음", color: .orange)
+            return
+        }
+        if logic.alignPathToRaycastHit(hitPoint) {
+            updateStatus("경로 방향 보정됨", color: .white)
+        } else {
+            updateStatus("경로 보정 실패", color: .orange)
+        }
+    }
+
+    private func raycastWorldPoint(from screenPoint: CGPoint) -> simd_float3? {
+        if let query = sceneView.raycastQuery(from: screenPoint, allowing: .estimatedPlane, alignment: .any),
+           let result = sceneView.session.raycast(query).first {
+            let c = result.worldTransform.columns.3
+            return simd_float3(c.x, c.y, c.z)
+        }
+
+        let near = sceneView.unprojectPoint(SCNVector3(Float(screenPoint.x), Float(screenPoint.y), 0))
+        let far = sceneView.unprojectPoint(SCNVector3(Float(screenPoint.x), Float(screenPoint.y), 1))
+        let origin = simd_float3(near.x, near.y, near.z)
+        let target = simd_float3(far.x, far.y, far.z)
+        let delta = target - origin
+        guard simd_length(delta) > 0.001 else { return nil }
+        let dir = simd_normalize(delta)
+        return origin + dir * 3.0
     }
 
     // MARK: - UI 세팅
@@ -2653,11 +2702,7 @@ class ARNavigationViewController: UIViewController, ARSCNViewDelegate, ARSession
         super.viewWillAppear(animated)
         let configuration = ARWorldTrackingConfiguration()
         configuration.worldAlignment = .gravity
-        // LiDAR sceneDepth — V3 localize multipart 의 depth 첨부 용. 미지원 단말이면 frameSemantics 미세팅 → frame.sceneDepth=nil.
-        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
-            configuration.frameSemantics.insert(.sceneDepth)
-        }
-        // LiDAR scene mesh — WallCenteringController 가 좌우 벽 raycast 에 사용.
+        // LiDAR scene mesh — 수동 경로 보정 raycast 와 WallCenteringController 가 사용.
         // 미지원 단말(non-LiDAR)이면 미세팅 → frame.anchors 에 ARMeshAnchor 0개 → controller no-op.
         if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
             configuration.sceneReconstruction = .mesh

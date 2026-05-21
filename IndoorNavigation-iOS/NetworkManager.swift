@@ -26,6 +26,15 @@ private func log(_ tag: String, _ items: Any...) {
     print("[\(tag)] \(body)")
 }
 
+private func prettyJSONBody(_ data: Data) -> String {
+    if let object = try? JSONSerialization.jsonObject(with: data),
+       let prettyData = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
+       let pretty = String(data: prettyData, encoding: .utf8) {
+        return pretty
+    }
+    return String(data: data, encoding: .utf8) ?? "(non-utf8 \(data.count) bytes)"
+}
+
 // MARK: - API 통신 매니저
 
 class NetworkManager {
@@ -120,14 +129,18 @@ class NetworkManager {
         request.timeoutInterval = 30
 
         do {
-            request.httpBody = try JSONEncoder().encode(requestDto)
+            let body = try JSONEncoder().encode(requestDto)
+            request.httpBody = body
             log("REQ", "POST", url.absoluteString)
+            log("REQ", "pathfinding body:\n\(prettyJSONBody(body))")
         } catch {
             completion(.failure(error))
             return
         }
 
-        Self.performJSON(request) { (result: Result<PathfindingResponse, Error>) in
+        Self.performJSON(request, rawResponseLogger: { data in
+            log("RES", "pathfinding raw:\n\(prettyJSONBody(data))")
+        }) { (result: Result<PathfindingResponse, Error>) in
             if case .success(let resp) = result {
                 let transitionCount = resp.floorTransitions?.count ?? 0
                 log("RES", "pathfinding: steps \(resp.steps.count), transitions \(transitionCount), total \(String(format: "%.1f", resp.totalDistance))m")
@@ -251,6 +264,7 @@ class NetworkManager {
     /// JSON 응답 디코딩 공통 처리. status guard → V1Error/Validation 디코드 → 본문 디코드.
     private static func performJSON<T: Decodable>(
         _ request: URLRequest,
+        rawResponseLogger: ((Data) -> Void)? = nil,
         completion: @escaping (Result<T, Error>) -> Void
     ) {
         URLSession.shared.dataTask(with: request) { data, response, error in
@@ -269,6 +283,7 @@ class NetworkManager {
                 completion(.failure(httpError(statusCode: statusCode, data: data)))
                 return
             }
+            rawResponseLogger?(data)
             do {
                 let result = try JSONDecoder().decode(T.self, from: data)
                 completion(.success(result))

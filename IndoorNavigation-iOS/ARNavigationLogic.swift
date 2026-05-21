@@ -118,6 +118,7 @@ class ARNavigationLogic {
     let maxImages = 1
     let captureInterval: TimeInterval = 0.8
     private static let localizeMinConfidence: Double = 0.8
+    private static let localizeMinMatches: Int = 50
     private static let initialLocalizationTimeoutSec: TimeInterval = 10.0
     /// 캡처 시점 카메라 이동 속도 임계 (m/s). 초과 시 motion blur 우려로 skip.
     let captureMaxTranslationVel: Float = 0.3
@@ -198,6 +199,7 @@ class ARNavigationLogic {
     private let periodicRelocalizeHardSetThresholdM: Float = 3.0
     /// 주기 V3 재측위 confidence 가드. 나머지 quality guard 는 디버깅 중 비활성.
     private let periodicRelocalizeMinConfidence: Double = 0.8
+    private let periodicRelocalizeMinMatches: Int = 50
     /// 캡처 시작 후 N장 도달까지 허용 timeout. limited tracking 무한 대기 → in-flight 락 영구 점유 방지.
     private static let periodicRelocalizeCaptureTimeoutSec: TimeInterval = 5.0
     private var periodicRelocalizeTimer: Timer?
@@ -223,6 +225,12 @@ class ARNavigationLogic {
     /// 현재 사용자가 진행 중인 step index (lastPathSteps 기준).
     /// recomputeCurrentStepIndex 가 단조 증가로 갱신.
     private var currentStepIndex: Int = 0
+    /// 사용자가 화면 탭으로 경로 방향을 맞춘 수동 보정값.
+    /// CoordinateTransformer 결과 위에 yaw 를 한 번 더 적용한다.
+    private var hasManualPathAlignment: Bool = false
+    private var manualPathAlignmentPivot = simd_float3.zero
+    private var manualPathAlignmentYaw: Float = 0
+    private var manualPathAlignmentOffset = simd_float3.zero
     /// processARFrame 내 1Hz throttle 용 마지막 tick 시각 (CACurrentMediaTime).
     private var lastNavStepTickAt: TimeInterval = 0
     /// 보행 평균 속도 (m/s) — remainingMinutes 계산. docs Phase 6.
@@ -321,6 +329,7 @@ class ARNavigationLogic {
         lastStartSnapDistance = nil
         hasNotifiedArrival = false
         lastPathSteps = []
+        clearManualPathAlignment()
         floorMapRequestGeneration += 1
         delegate?.hideFloorNavigationMap()
         currentStepIndex = 0
@@ -577,6 +586,15 @@ class ARNavigationLogic {
                 return
             }
             failInitialLocalization(message: "위치 인식 신뢰도가 낮아요.\n다시 한번 스캔해 주세요.")
+            return
+        }
+
+        let numMatches = response.numMatches ?? 0
+        guard numMatches >= Self.localizeMinMatches else {
+            if retryInitialLocalizationIfAllowed(reason: "numMatches \(numMatches) < \(Self.localizeMinMatches)") {
+                return
+            }
+            failInitialLocalization(message: "위치 인식 매칭 수가 부족해요.\n다시 한번 스캔해 주세요.")
             return
         }
 
@@ -1035,7 +1053,7 @@ class ARNavigationLogic {
            let tx = tPos.x, let ty = tPos.y, let tz = tPos.z {
             let serverPos = simd_float3(Float(pose.x ?? 0), Float(pose.y ?? 0), Float(pose.z ?? 0))
             let input = routeTransformInput(serverPosition: serverPos, pose: pose, arPose: arPose)
-            let tAR = CoordinateTransformer.transform(
+            let tAR = transformRoutePoint(
                 serverPoint: simd_float3(Float(tx), Float(ty), Float(tz)),
                 input: input
             )
@@ -1139,6 +1157,7 @@ class ARNavigationLogic {
         destinationARPosition = nil
         hasNotifiedArrival = false
         lastStartSnapDistance = nil
+        clearManualPathAlignment()
         wallCenteringController?.stop()
         wallCenteringController = nil
         floorMapPolygonRingsCache = []
@@ -1347,6 +1366,20 @@ class ARNavigationLogic {
                 prevLocalizedPose: prevLocalizedPoseSnapshot,
                 prevMatchedARPose: prevMatchedARPoseSnapshot,
                 reason: "confidence_below_threshold"
+            )
+            return
+        }
+
+        let numMatches = response.numMatches ?? 0
+        guard numMatches >= periodicRelocalizeMinMatches else {
+            print("[PeriodicV3] numMatches \(numMatches) < \(periodicRelocalizeMinMatches) — 결과 무시")
+            self.dumpPeriodicRelocalizeReject(
+                response: response,
+                capturedImages: capturedImages,
+                capturedPoses: capturedPoses,
+                prevLocalizedPose: prevLocalizedPoseSnapshot,
+                prevMatchedARPose: prevMatchedARPoseSnapshot,
+                reason: "num_matches_below_threshold"
             )
             return
         }
@@ -1746,6 +1779,139 @@ class ARNavigationLogic {
         )
     }
 
+    private func currentCameraPosition() -> simd_float3? {
+        guard let frame = arSession?.currentFrame else { return nil }
+        let c = frame.camera.transform.columns.3
+        return simd_float3(c.x, c.y, c.z)
+    }
+
+    private func clearManualPathAlignment() {
+        hasManualPathAlignment = false
+        manualPathAlignmentPivot = .zero
+        manualPathAlignmentYaw = 0
+        manualPathAlignmentOffset = .zero
+    }
+
+    private static func rotateXZ(_ point: simd_float3, around pivot: simd_float3, yaw: Float) -> simd_float3 {
+        let dx = point.x - pivot.x
+        let dz = point.z - pivot.z
+        let c = cos(yaw)
+        let s = sin(yaw)
+        return simd_float3(
+            pivot.x + dx * c - dz * s,
+            point.y,
+            pivot.z + dx * s + dz * c
+        )
+    }
+
+    private func applyManualPathAlignment(to point: simd_float3) -> simd_float3 {
+        guard hasManualPathAlignment else { return point }
+        let rotated = Self.rotateXZ(point, around: manualPathAlignmentPivot, yaw: manualPathAlignmentYaw)
+        return simd_float3(
+            rotated.x + manualPathAlignmentOffset.x,
+            rotated.y,
+            rotated.z + manualPathAlignmentOffset.z
+        )
+    }
+
+    private func transformRoutePoint(
+        serverPoint: simd_float3,
+        input: CoordinateTransformer.Input,
+        applyManualAlignment: Bool = true
+    ) -> simd_float3 {
+        let raw = CoordinateTransformer.transform(serverPoint: serverPoint, input: input)
+        return applyManualAlignment ? applyManualPathAlignment(to: raw) : raw
+    }
+
+    private func transformedRoutePoint(
+        for step: PathStep,
+        input: CoordinateTransformer.Input,
+        applyManualAlignment: Bool = true
+    ) -> simd_float3? {
+        guard let pos = step.position,
+              let x = pos.x, let y = pos.y, let z = pos.z else { return nil }
+        return transformRoutePoint(
+            serverPoint: simd_float3(Float(x), Float(y), Float(z)),
+            input: input,
+            applyManualAlignment: applyManualAlignment
+        )
+    }
+
+    private static func normalizedXZ(from origin: simd_float3, to point: simd_float3, minLength: Float = 0.2) -> simd_float2? {
+        let dx = point.x - origin.x
+        let dz = point.z - origin.z
+        let len = sqrt(dx * dx + dz * dz)
+        guard len >= minLength else { return nil }
+        return simd_float2(dx / len, dz / len)
+    }
+
+    private func routeAlignmentTarget(
+        input: CoordinateTransformer.Input,
+        cameraPos: simd_float3
+    ) -> (index: Int, rawPoint: simd_float3)? {
+        guard !lastPathSteps.isEmpty else { return nil }
+        let lastIdx = lastPathSteps.count - 1
+        let preferredStart = (currentStepIndex <= 0 && lastIdx >= 1) ? 1 : currentStepIndex
+        let startIdx = max(0, min(preferredStart, lastIdx))
+        for i in startIdx...lastIdx {
+            let step = lastPathSteps[i]
+            if let stepFloor = step.floorLevel, let curFloor = localizedFloorLevel, stepFloor != curFloor {
+                continue
+            }
+            guard let point = transformedRoutePoint(for: step, input: input, applyManualAlignment: false),
+                  Self.normalizedXZ(from: cameraPos, to: point, minLength: 0.4) != nil else { continue }
+            return (i, point)
+        }
+        return nil
+    }
+
+    /// 화면 탭 raycast 지점으로 현재 경로를 yaw 보정.
+    /// 기준점은 "현재 카메라 → 다음 step raw transform" 방향이다.
+    @discardableResult
+    func alignPathToRaycastHit(_ hitPoint: simd_float3) -> Bool {
+        guard let arPose = matchedARPose, let pose = localizedPose else {
+            print("[PathAlign] skip — localized pose 없음")
+            return false
+        }
+        guard let cameraPos = currentCameraPosition() ?? lastCameraPos else {
+            print("[PathAlign] skip — AR camera pose 없음")
+            return false
+        }
+
+        let serverPos = simd_float3(Float(pose.x ?? 0), Float(pose.y ?? 0), Float(pose.z ?? 0))
+        let input = routeTransformInput(serverPosition: serverPos, pose: pose, arPose: arPose)
+        guard let target = routeAlignmentTarget(input: input, cameraPos: cameraPos) else {
+            print("[PathAlign] skip — 보정 기준 step 없음")
+            return false
+        }
+        guard let expected = Self.normalizedXZ(from: cameraPos, to: target.rawPoint),
+              let touched = Self.normalizedXZ(from: cameraPos, to: hitPoint) else {
+            print("[PathAlign] skip — 방향 벡터 너무 짧음")
+            return false
+        }
+
+        let cross = expected.x * touched.y - expected.y * touched.x
+        let dot = expected.x * touched.x + expected.y * touched.y
+        let yawDelta = atan2(cross, dot)
+
+        manualPathAlignmentPivot = cameraPos
+        manualPathAlignmentYaw = yawDelta
+        manualPathAlignmentOffset = .zero
+        hasManualPathAlignment = true
+
+        let yawDeg = yawDelta * 180 / .pi
+        print("[PathAlign] applied targetStep=\(target.index) yawDeg=\(yawDeg)")
+
+        drawPathFromSteps(lastPathSteps, isRelocalizeRefresh: true)
+        refreshFloorNavigationMap(routeSteps: lastPathSteps, currentFrame: arSession?.currentFrame, isRelocalizeRefresh: true)
+        delegate?.updateMarkers(makeActiveMarkerList(cameraPos: cameraPos))
+        delegate?.updateTurnArrow(makeTurnArrowViewModel(cameraPos: cameraPos))
+        if let vm = makeNavigationStepViewModel(cameraPos: cameraPos) {
+            delegate?.updateNavigationStep(vm)
+        }
+        return true
+    }
+
     private func pathFloorY(arPose: simd_float4x4) -> Float {
         arPose.columns.3.y
     }
@@ -1759,8 +1925,8 @@ class ARNavigationLogic {
         print("[NAV] path with \(lastPathSteps.count) steps:")
         for (i, s) in lastPathSteps.enumerated() {
             let kind = Self.navigationActionKind(steps: lastPathSteps, at: i)
-            let pStr = s.position.map { p in "(\(p.x ?? -999),\(p.y ?? -999))" } ?? "nil"
-            print("[NAV]  [\(i)] floor=\(s.floorLevel ?? -1) pos=\(pStr) kind=\(kind) instruction=\"\(s.instruction ?? "")\"")
+            let pStr = s.position.map { p in "(\(p.x ?? -999),\(p.y ?? -999),\(p.z ?? -999))" } ?? "nil"
+            print("[NAV]  [\(i)] floor=\(s.floorLevel ?? -1) node=\(s.nodeId ?? "?") pos=\(pStr) kind=\(kind) instruction=\"\(s.instruction ?? "")\"")
         }
         guard let arPose = matchedARPose, let pose = localizedPose else { return }
 
@@ -1778,7 +1944,7 @@ class ARNavigationLogic {
             }
             guard let pos = step.position,
                   let x = pos.x, let y = pos.y, let z = pos.z else { return nil }
-            return CoordinateTransformer.transform(
+            return transformRoutePoint(
                 serverPoint: simd_float3(Float(x), Float(y), Float(z)),
                 input: input
             )
@@ -1800,7 +1966,7 @@ class ARNavigationLogic {
         if let lastStep = steps.last, let p = lastStep.position,
            let lx = p.x, let ly = p.y, let lz = p.z {
             let serverDest = simd_float3(Float(lx), Float(ly), Float(lz))
-            destinationARPosition = CoordinateTransformer.transform(
+            destinationARPosition = transformRoutePoint(
                 serverPoint: serverDest,
                 input: input
             )
@@ -1841,7 +2007,7 @@ class ARNavigationLogic {
         let serverPos = simd_float3(Float(pose.x ?? 0), Float(pose.y ?? 0), Float(pose.z ?? 0))
         let input = routeTransformInput(serverPosition: serverPos, pose: pose, arPose: arPose)
         let transformed: [(stepNumber: Int, ar: simd_float3)] = rawSteps.map { s in
-            let ar = CoordinateTransformer.transform(
+            let ar = transformRoutePoint(
                 serverPoint: simd_float3(Float(s.position.x), Float(s.position.y), Float(s.position.z)),
                 input: input
             )
@@ -1980,7 +2146,7 @@ class ARNavigationLogic {
             guard let p = s.position,
                   let sx = p.x, let sy = p.y, let sz = p.z else { return nil }
             let serverPoint = simd_float3(Float(sx), Float(sy), Float(sz))
-            let arPoint = CoordinateTransformer.transform(serverPoint: serverPoint, input: input)
+            let arPoint = transformRoutePoint(serverPoint: serverPoint, input: input)
             let dx = cam.x - arPoint.x
             let dz = cam.z - arPoint.z
             let distXZ = Double(sqrt(dx * dx + dz * dz))
@@ -2053,7 +2219,7 @@ class ARNavigationLogic {
                             continue
                         }
                         let sp = simd_float3(Float(sx), Float(sy), Float(sz))
-                        let ap = CoordinateTransformer.transform(serverPoint: sp, input: input)
+                        let ap = transformRoutePoint(serverPoint: sp, input: input)
                         let tdx = cameraPos.x - ap.x
                         let tdz = cameraPos.z - ap.z
                         let td = sqrt(tdx * tdx + tdz * tdz)
@@ -2077,7 +2243,7 @@ class ARNavigationLogic {
             return []
         }
         let serverPoint = simd_float3(Float(sx), Float(sy), Float(sz))
-        let arPoint = CoordinateTransformer.transform(serverPoint: serverPoint, input: input)
+        let arPoint = transformRoutePoint(serverPoint: serverPoint, input: input)
         let worldPos = arObjectPosition(from: arPoint, arPose: arPose, yOffset: 1.0)
 
         // turn 분기에서 nextTurn ↔ distance 임계 판정용 카메라 ↔ 타겟 XZ 거리.
@@ -2152,7 +2318,7 @@ class ARNavigationLogic {
             guard let pos = lastPathSteps[i].position,
                   let sx = pos.x, let sy = pos.y, let sz = pos.z else { return nil }
             let serverPoint = simd_float3(Float(sx), Float(sy), Float(sz))
-            let arPoint = CoordinateTransformer.transform(serverPoint: serverPoint, input: input)
+            let arPoint = transformRoutePoint(serverPoint: serverPoint, input: input)
             let dx = cam.x - arPoint.x
             let dz = cam.z - arPoint.z
             return Double(sqrt(dx * dx + dz * dz))
@@ -2284,7 +2450,7 @@ class ARNavigationLogic {
                 continue
             }
             let serverPoint = simd_float3(Float(sx), Float(sy), Float(sz))
-            let arPoint = CoordinateTransformer.transform(serverPoint: serverPoint, input: input)
+            let arPoint = transformRoutePoint(serverPoint: serverPoint, input: input)
             let dx = cameraPos.x - arPoint.x
             let dz = cameraPos.z - arPoint.z
             let d = sqrt(dx * dx + dz * dz)
