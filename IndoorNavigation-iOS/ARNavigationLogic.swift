@@ -66,6 +66,18 @@ protocol ARNavigationLogicDelegate: AnyObject {
     func showRouteCalculating(_ visible: Bool)
     func showFloorTransition(transitionType: String, targetFloor: Int?, currentFloor: Int?)
     func hideFloorTransition()
+    /// 초기 측위 + pathfinding 응답까지 도착했을 때 사용자에게 "현재 위치가 {POI}이(가) 맞나요?" 모달 표시.
+    /// nearPoiName 이 nil/빈 문자열이면 POI 토큰 없이 "현재 위치가 맞나요?" fallback.
+    func showStartConfirmation(nearPoiName: String?)
+    /// 사용자가 확인/취소를 눌렀거나 새 trial 진입으로 모달이 더 이상 유효하지 않을 때 닫기.
+    func dismissStartConfirmation()
+    /// 출발지 확인 → "전체 경로 안내" 화면 표시. 사용자가 "안내 시작" 누르면 logic.startNavigation 호출.
+    /// items 는 [origin, step…, destination] 형태로 이미 구성됨.
+    func showRouteOverview(items: [RouteOverviewItem], totalDistanceMeters: Double, destinationName: String)
+    /// startNavigation / cancelRouteOverview 호출 시 화면 dismiss.
+    func dismissRouteOverview()
+    /// 취소 → 새 trial 진입 직전에 locateButton 라벨을 초기 상태("주변 스캔") 로 복원.
+    func resetLocateButtonLabel()
 }
 
 // MARK: - Logic
@@ -162,15 +174,32 @@ class ARNavigationLogic {
 
     // 층 이동 인터렉션
     private var hasActiveFloorTransition: Bool = false
+    /// triggerFloorTransition 마지막 발화 시각 (CACurrentMediaTime). 동일 step 도달 시 1Hz tick 마다
+    /// 재트리거되는 것을 막는 안전망. 사용자가 모달을 닫고 restart 흐름에 진입할 때까지의 짧은 구간에
+    /// detectFloorTransition 이 계속 조건 만족할 수 있어 cooldown 으로 방어.
+    private var lastFloorTransitionTriggerAt: TimeInterval = 0
+    private let floorTransitionRetriggerCooldownSec: TimeInterval = 5.0
     private var pendingRemainingSteps: [PathStep] = []
     private var pendingTargetFloor: Int? = nil
     /// 층 전환 트리거 시 cached floor map 의 connectors[].stops[] 에서 lookup 한 target 층 floorId.
     /// 다음 측위(restartFromFloorTransition 직후)의 floor hint 로 사용 — 옛 userCurrentFloorId 가 stale 인 문제 해결.
     private var pendingTargetFloorId: String? = nil
     private var isFloorTransitionRestart: Bool = false
+    /// 층 전환 재시작 직후의 V3 측위 + pathfinding 응답이 도착 층(=startFloorLevel) 단일 층이면
+    /// 출발지 확인 모달/RouteOverview 게이트를 건너뛰고 즉시 안내 진입하기 위한 1회성 플래그.
+    /// startV3Pathfinding success case 에서 소비. failure / resetForNewTrial 에서도 클리어.
+    private var pendingFloorTransitionRestart: Bool = false
+    /// 사용자가 "안내 시작" 을 한 번이라도 누른 적이 있는지. true 가 되면 이후 모든 측위(restart / 사용자 재측위 등)
+    /// 에서 출발지 확인 모달 + RouteOverview 게이트를 우회하고 즉시 안내 진입. cancelStartConfirmation /
+    /// cancelRouteOverview 에서만 false 로 복귀 (사용자가 명시적으로 첫 측위로 되돌리는 경우).
+    private var hasShownInitialNavigation: Bool = false
+    /// pathfinding 응답의 raw steps (다층 전체). detectFloorTransition 이 prefix 끝의 transition step
+    /// 에서 다음 층(targetFloor) 을 raw 에서 lookup 할 때 사용. resetForNewTrial 에서 클리어.
+    private var pendingRawSteps: [PathStep] = []
     /// 층 전환 모달 트리거 거리 (m). stairs/elevator 노드 step 위치와 카메라 사이 XZ 거리.
     /// 이 값 이내일 때만 detectFloorTransition 이 트리거. 너무 빡빡하면 빨리 걷는 사용자가 통과 가능, 너무 넓으면 일찍 뜸.
-    private let floorTransitionTriggerDistance: Float = 2.0
+    /// arrivalThreshold(2.0m) 와 경합해 모달이 안 뜨는 문제 방지 위해 3.0m 로 상향.
+    private let floorTransitionTriggerDistance: Float = 3.0
 
     // 경로 시작점 진단
     private var lastStartSnapDistance: Double?
@@ -195,11 +224,19 @@ class ARNavigationLogic {
     private let periodicRelocalizeBlendAlpha: Float = 0.18
     /// 주기 V3 재측위 응답이 prev 와 이만큼(XYZ) 차이나면 blend 우회하고 hard-set. 큰 변화는 정확한 측위로 간주하고 즉시 반영.
     /// 좌회전 후 첫 측위 같은 케이스 — blend 끌어당김으로 인한 wrong-jump 회피.
-    /// 1단계 quick win — 2.0 → 3.0 상향. hard-set(즉시 점프) 발동 빈도 감소.
-    private let periodicRelocalizeHardSetThresholdM: Float = 3.0
-    /// 주기 V3 재측위 confidence 가드. 나머지 quality guard 는 디버깅 중 비활성.
+    /// 2단계 quick win — 3.0 → 5.0 상향. 실측 케이스(2026-05-21 15:41:12)에서 Δ=6.75m + 회전 18° 드리프트가
+    /// 그대로 hard-set 되어 path 가 우측으로 밀림 → blend 적용 범위를 넓혀 노이즈 측위 영향 축소.
+    private let periodicRelocalizeHardSetThresholdM: Float = 5.0
+    /// 주기 V3 재측위 confidence 가드. 사용자 요청 기준: 0.8 미만 폐기.
     private let periodicRelocalizeMinConfidence: Double = 0.8
+    /// 주기 V3 재측위 feature match 수 가드. 사용자 요청 기준: 50 미만 폐기.
     private let periodicRelocalizeMinMatches: Int = 50
+    /// propagated prev quat 대비 응답 quat 회전 변화 가드. propagated 기준이라 정상이면 거의 0,
+    /// drift+noise 합쳐도 한 자릿수 도 수준. 45° 는 명백한 wrong-match 만 컷.
+    private let periodicRelocalizeMaxRotationDeltaDeg: Float = 45.0
+    /// (server pose, ARKit pose) 페어로 정의되는 server-world → ARKit-world 회전이 이전 페어 대비 이 값보다 크게
+    /// 흔들리면 wrong-match 로 간주. 실측 케이스(15:41:12)에서 약 18° 회전 드리프트가 path 우측 밀림의 직접 원인.
+    private let periodicRelocalizeMaxTransformRotationDeltaDeg: Float = 10.0
     /// 캡처 시작 후 N장 도달까지 허용 timeout. limited tracking 무한 대기 → in-flight 락 영구 점유 방지.
     private static let periodicRelocalizeCaptureTimeoutSec: TimeInterval = 5.0
     private var periodicRelocalizeTimer: Timer?
@@ -240,6 +277,16 @@ class ARNavigationLogic {
     /// turn step 3D 화살표 진입 임계 (XZ, m). 카메라 ↔ turn step 거리 ≤ 10m 일 때 NextArrow 진입 (사양 §3).
     private static let turnArrowLookaheadM: Double = 10.0
 
+    // MARK: - 출발지 확인 모달 게이트
+    /// 초기 측위 + pathfinding 응답까지 도달 후 사용자 확인 대기 중인지 여부.
+    /// true 동안: HUD/리본/쉐브론/미니맵 노출/주기 재측위/벽 보정 모두 보류.
+    /// confirmStartLocation 호출 시 false 로 풀리고 pendingPostConfirmRender 가 실행되어 실제 렌더링 시작.
+    private var isAwaitingStartConfirmation: Bool = false
+    /// 확인 누를 때 실행할 렌더링/HUD/주기 측위 시작 클로저. 취소 시 nil 로 폐기.
+    private var pendingPostConfirmRender: (() -> Void)?
+    /// 출발지 확인 후 "전체 경로 안내" 화면 구성에 사용할 pathfinding steps.
+    /// pathfinding 응답에서 채우고 startNavigation/cancelRouteOverview 호출 시 비움.
+    private var pendingOverviewSteps: [PathStep] = []
     // MARK: - 외부 노출
 
     func setGuidanceDelegate(_ delegate: GuidanceDirectorDelegate) {
@@ -275,7 +322,10 @@ class ARNavigationLogic {
                                       frame.camera.transform.columns.3.z)
                 recomputeCurrentStepIndex(cameraPos: cam)
                 // Floor-transition 자동 트리거: currentStepIndex 가 floor 변경 직전 step 도달 시 모달 표시
+                // cooldown 으로 매 tick 반복 트리거 방어 (안전망).
+                let nowMt = CACurrentMediaTime()
                 if !hasActiveFloorTransition,
+                   nowMt - lastFloorTransitionTriggerAt >= floorTransitionRetriggerCooldownSec,
                    let info = detectFloorTransition(currentStepIdx: currentStepIndex, cameraPos: cam) {
                     triggerFloorTransition(type: info.type, targetFloor: info.targetFloor, currentStepIdx: currentStepIndex)
                 }
@@ -342,6 +392,15 @@ class ARNavigationLogic {
 
         // GuidanceDirector 도 reset (Phase 5 dead path 지만 호출 부수효과 없게)
         guidanceDirector.reset()
+
+        // 출발지 확인 모달 게이트도 함께 리셋 — 새 trial 진입 시 이전 pending 렌더링/대기 상태 폐기.
+        isAwaitingStartConfirmation = false
+        pendingPostConfirmRender = nil
+        pendingOverviewSteps = []
+        pendingRawSteps = []
+        // 층 전환 재시작 1회성 플래그도 리셋 — 새 trial 은 일반 흐름이라 도착 층 즉시 안내 게이트 우회 X.
+        pendingFloorTransitionRestart = false
+        // hasShownInitialNavigation 는 명시적 cancel 외엔 유지 — trial 갱신만으로 모달이 다시 뜨지 않게.
     }
 
     func startLocalizationFlow() {
@@ -349,12 +408,18 @@ class ARNavigationLogic {
             delegate?.updateStatus("AR 세션이 준비되지 않았습니다. 잠시 후 다시 시도하세요.", color: .systemYellow)
             return
         }
+        // 출발지 확인 모달이 떠 있는 동안엔 새 측위 트리거 차단 — 더블탭/외부 호출 중복 방지.
+        if isAwaitingStartConfirmation { return }
 
         // 이미 측위 진행 중(=localizedPose 존재 + 활성 경로 보유)이면 hard reset 금지.
         // 사용자가 locate 버튼을 재탭한 경우 path/marker/chevron/currentStepIndex 전부 유지하고
         // 즉시 1회 주기 측위만 강제 트리거해서 ARKit world origin drift 를 보정한다.
         // (resetForNewTrial → 서버 wrong-match → 새 19-step 경로 발급으로 인한 60m 오안내 방지)
         if localizedPose != nil && !lastPathSteps.isEmpty {
+            // 사용자 수동 측위 트리거 — 다른 층으로 이동했을 가능성 있어 옛 floorId hint 금지.
+            // localizedFloorId 비워두면 floorIdHint 우선순위가 자연스럽게 nil(ANY 매칭) 또는
+            // pendingTargetFloorId 로 떨어진다. drift 보정 케이스도 ANY 매칭이 같은 층 잡으므로 무해.
+            localizedFloorId = nil
             forcePeriodicRelocalizeNow()
             return
         }
@@ -536,6 +601,9 @@ class ARNavigationLogic {
         let floorIdHint: String? = {
             if let f = localizedFloorId, !f.isEmpty { return f }
             if let f = pendingTargetFloorId, !f.isEmpty { return f }
+            // 층 전환 후 lookup 실패한 경우엔 옛 시작층(userCurrentFloorId) hint 금지 — wrong-match 방지.
+            // 차라리 nil 로 두고 서버 ANY 매칭에 위임한다.
+            if pendingFloorTransitionRestart { return nil }
             return (userCurrentFloorId?.isEmpty == false) ? userCurrentFloorId : nil
         }()
         NetworkManager.shared.localizeV3(
@@ -655,18 +723,11 @@ class ARNavigationLogic {
 
         delegate?.showRouteCalculating(false)
         delegate?.setLoading(false)
-        delegate?.updateStatus("\(destinationName) 방향으로 이동하세요.", color: .white)
-        delegate?.setHUDVisible(true)
+        // updateStatus / setHUDVisible / lastPeriodicRelocalizeCameraPos / startPeriodicRelocalize /
+        // startWallCenteringIfNeeded 은 출발지 확인 모달 "확인" 후 pendingPostConfirmRender 안에서 실행.
         startV3Pathfinding(startFloorLevel: response.floorLevel,
                            translation: translation,
                            areaId: response.areaId)
-        // 주기 V3 재측위 활성화 — 10s cadence + 2m 이동 가드 + blend.
-        if let mPose = self.matchedARPose {
-            let c = mPose.columns.3
-            lastPeriodicRelocalizeCameraPos = simd_float3(c.x, c.y, c.z)
-        }
-        startPeriodicRelocalize()
-        startWallCenteringIfNeeded()
     }
 
     /// LiDAR 지원 단말에서 WallCenteringController 시작 (idempotent).
@@ -760,9 +821,14 @@ class ARNavigationLogic {
     #endif
 
     /// 2D floor map 갱신. 신규 경로 흐름에서는 configure (showFloorNavigationMap) 로 전체 재구성.
-    /// - Parameter isRelocalizeRefresh: 주기 재측위/PnP 보정 시 호출이면 true. 캐시된 map 이 있으면 configure 우회 →
-    ///   updateFloorNavigationPosition 만 호출해 위치/방향 보간 메커니즘을 활용 (시각적 점프 방지).
-    private func refreshFloorNavigationMap(routeSteps: [PathStep], currentFrame: ARFrame?, isRelocalizeRefresh: Bool = false) {
+    /// - Parameter isRelocalizeRefresh: 주기 재측위/PnP 보정 시 호출이면 true. 현재는 일반 경로(showFloorNavigationMap)
+    ///   와 동일 흐름 — routeSteps 갱신을 보장하기 위함. 위치/방향 시각적 보간은 delegate 측 책임.
+    /// - Parameter onMapReady: floorMapCache 적재(캐시 hit / fetch 성공 / fetch 실패) 가 끝나면 호출되는 콜백.
+    ///   출발지 확인 모달 표시 타이밍 게이트로 사용 — nearestPOIName 이 destinations 를 읽으려면 캐시가 채워져 있어야 함.
+    private func refreshFloorNavigationMap(routeSteps: [PathStep],
+                                           currentFrame: ARFrame?,
+                                           isRelocalizeRefresh: Bool = false,
+                                           onMapReady: (() -> Void)? = nil) {
         let resolvedFloorId = localizedFloorId ?? floorId
         guard !resolvedFloorId.isEmpty else { return }
 
@@ -772,21 +838,21 @@ class ARNavigationLogic {
 
         let currentPose = currentFloorNavigationPose(frame: currentFrame)
 
-        // 보정 모드 + map 캐시 hit: configure 우회 → updateCurrentPosition 만 호출해 보간 작동.
-        if isRelocalizeRefresh, floorMapCache[cacheKey] != nil {
-            delegate?.updateFloorNavigationPosition(
-                currentPose?.position,
-                headingDegrees: currentPose?.headingDegrees
-            )
-            return
-        }
+        // 보정 모드 + 캐시 hit 분기 제거: routeSteps 갱신 없이 position 만 업데이트되면 2D 경로가 stale.
+        // 캐시 hit 일반 분기(아래 showFloorNavigationMap)로 통일 — 시각적 점프 방지는 delegate 측 보간 책임.
 
         let cachedFloorLevel = floorMapCache[cacheKey]?.floorLevel ?? localizedFloorLevel
         let destinationPoint: CGPoint? = {
+            // 현재 층의 마지막 step 이 transition (계단/엘리베이터) 이면 destinationPin 미표시 —
+            // 2D 미니맵의 0.2m 가드가 같은 좌표의 계단/엘리베이터 노드 마커를 가리는 문제 방지.
             if let lvl = cachedFloorLevel,
-               let pos = routeSteps.last(where: { $0.floorLevel == lvl })?.position,
-               let x = pos.x, let y = pos.y {
-                return CGPoint(x: x, y: y)
+               let lastIdxOnFloor = routeSteps.lastIndex(where: { $0.floorLevel == lvl }) {
+                let lastOnFloor = routeSteps[lastIdxOnFloor]
+                let lastAction = Self.navigationActionKind(steps: routeSteps, at: lastIdxOnFloor)
+                if isTransitionStep(lastOnFloor, action: lastAction) { return nil }
+                if let pos = lastOnFloor.position, let x = pos.x, let y = pos.y {
+                    return CGPoint(x: x, y: y)
+                }
             }
             guard let pos = routeSteps.last?.position, let x = pos.x, let y = pos.y else { return nil }
             return CGPoint(x: x, y: y)
@@ -800,14 +866,18 @@ class ARNavigationLogic {
             if self.wallCenteringController == nil {
                 self.startWallCenteringIfNeeded()
             }
-            delegate?.showFloorNavigationMap(
-                cached,
-                routeSteps: routeSteps,
-                currentPosition: currentPose?.position,
-                currentHeadingDegrees: currentPose?.headingDegrees,
-                destinationName: self.destinationName,
-                destinationWorldPoint: destinationPoint
-            )
+            // 출발지 확인 모달 대기 중엔 2D 미니맵 노출 지연 — 사용자가 확인을 눌러야 보임.
+            if !isAwaitingStartConfirmation {
+                delegate?.showFloorNavigationMap(
+                    cached,
+                    routeSteps: routeSteps,
+                    currentPosition: currentPose?.position,
+                    currentHeadingDegrees: currentPose?.headingDegrees,
+                    destinationName: self.destinationName,
+                    destinationWorldPoint: destinationPoint
+                )
+            }
+            onMapReady?()
             return
         }
 
@@ -828,69 +898,48 @@ class ARNavigationLogic {
                     }
                     let currentPose = self.currentFloorNavigationPose(frame: self.arSession?.currentFrame)
                     let destinationPoint: CGPoint? = {
-                        guard let pos = routeSteps.last(where: { $0.floorLevel == map.floorLevel })?.position,
-                              let x = pos.x, let y = pos.y else {
-                            guard let pos = routeSteps.last?.position, let x = pos.x, let y = pos.y else { return nil }
-                            return CGPoint(x: x, y: y)
+                        // 현재 층 마지막 step 이 transition 이면 destinationPin 미표시 (2D 마커 가림 방지).
+                        if let lastIdxOnFloor = routeSteps.lastIndex(where: { $0.floorLevel == map.floorLevel }) {
+                            let lastOnFloor = routeSteps[lastIdxOnFloor]
+                            let lastAction = Self.navigationActionKind(steps: routeSteps, at: lastIdxOnFloor)
+                            if self.isTransitionStep(lastOnFloor, action: lastAction) { return nil }
+                            if let pos = lastOnFloor.position, let x = pos.x, let y = pos.y {
+                                return CGPoint(x: x, y: y)
+                            }
                         }
+                        guard let pos = routeSteps.last?.position, let x = pos.x, let y = pos.y else { return nil }
                         return CGPoint(x: x, y: y)
                     }()
-                    self.delegate?.showFloorNavigationMap(
-                        map,
-                        routeSteps: routeSteps,
-                        currentPosition: currentPose?.position,
-                        currentHeadingDegrees: currentPose?.headingDegrees,
-                        destinationName: self.destinationName,
-                        destinationWorldPoint: destinationPoint
-                    )
+                    // 출발지 확인 모달 대기 중엔 2D 미니맵 노출 지연.
+                    if !self.isAwaitingStartConfirmation {
+                        self.delegate?.showFloorNavigationMap(
+                            map,
+                            routeSteps: routeSteps,
+                            currentPosition: currentPose?.position,
+                            currentHeadingDegrees: currentPose?.headingDegrees,
+                            destinationName: self.destinationName,
+                            destinationWorldPoint: destinationPoint
+                        )
+                    }
+                    onMapReady?()
                 case .failure(let error):
                     print("[FloorMap] fetch failed floorId=\(resolvedFloorId) areaId=\(self.localizedAreaId ?? "nil"): \(error)")
+                    // 실패해도 모달은 fallback 텍스트로 띄울 수 있게 콜백 호출.
+                    onMapReady?()
                 }
             }
         }
     }
 
     private func currentFloorNavigationPose(frame: ARFrame?) -> (position: Position, headingDegrees: Float?)? {
-        guard let pose = localizedPose,
-              let x = pose.x,
-              let y = pose.y,
-              let z = pose.z,
-              let qx = pose.qx,
-              let qy = pose.qy,
-              let qz = pose.qz,
-              let qw = pose.qw else { return nil }
-
-        let serverPosition = simd_float3(Float(x), Float(y), Float(z))
-        let serverQuaternion = simd_quatf(ix: Float(qx), iy: Float(qy), iz: Float(qz), r: Float(qw))
-
-        guard let frame, let matchedARPose else {
-            return (
-                Position(x: x, y: y, z: z),
-                serverHeadingDegrees(from: serverQuaternion)
-            )
-        }
-
-        let input = CoordinateTransformer.Input(
-            serverPosition: serverPosition,
-            serverQuaternion: serverQuaternion,
-            arCameraPose: matchedARPose
-        )
-        let cameraTransform = frame.camera.transform
-        let arCameraPosition = simd_float3(
-            cameraTransform.columns.3.x,
-            cameraTransform.columns.3.y,
-            cameraTransform.columns.3.z
-        )
-        let forwardAR4 = cameraTransform * simd_float4(0, 0, -1, 1)
-        let arForwardPoint = simd_float3(forwardAR4.x, forwardAR4.y, forwardAR4.z)
-
-        let currentServer = arWorldPointToServer(arCameraPosition, input: input)
-        let forwardServer = arWorldPointToServer(arForwardPoint, input: input)
-        let heading = Float(atan2(forwardServer.y - currentServer.y,
-                                  forwardServer.x - currentServer.x) * 180 / .pi)
-
+        // 매칭 시점 페어를 현재 카메라 시점으로 전진 — 전진된 server camera pose 가 곧 "지금 사용자 위치/방향".
+        // frame == nil 일 땐 bridgePosePair 가 matched 페어 그대로 반환하므로 fallback 동작 보존.
+        guard let bridge = bridgePosePair(currentFrame: frame) else { return nil }
+        let heading = serverHeadingDegrees(from: bridge.serverQuat)
         return (
-            Position(x: Double(currentServer.x), y: Double(currentServer.y), z: Double(currentServer.z)),
+            Position(x: Double(bridge.serverPos.x),
+                     y: Double(bridge.serverPos.y),
+                     z: Double(bridge.serverPos.z)),
             heading
         )
     }
@@ -913,7 +962,106 @@ class ARNavigationLogic {
         return Float(atan2(forward.y, forward.x) * 180 / .pi)
     }
 
+    /// matchedARPose (캡처 시점 ARKit pose) ↔ currentFrame.camera.transform (렌더 시점 ARKit pose) 의
+    /// motion delta 만큼 서버 pose 를 server world frame 에서 전진시켜 새 bridge 페어를 반환.
+    ///
+    ///   ΔT_AR    = currentAR · matchedAR⁻¹                       (ARKit world 내 모션)
+    ///   T_AW←SW  = matchedAR · M · T_SC_match⁻¹                  (server world → ARKit world bridge)
+    ///   ΔT_SW    = T_AW←SW⁻¹ · ΔT_AR · T_AW←SW                   (conjugation: ARKit world → server world)
+    ///   T_SC_now = ΔT_SW · T_SC_match                            (서버 pose 같은 모션 전진)
+    ///
+    /// `currentFrame == nil` 또는 matched 데이터 누락 시 매칭 시점 페어 그대로 반환.
+    /// ARKit 가 drift 없는 한 결과는 (T_SC_match, matchedARPose) 와 변환식 상 등가지만, drift 가 있으면
+    /// "현재 카메라 시점" 기준으로 그만큼을 흡수해 chevron / 2D heading 이 같이 따라간다.
+    private func bridgePosePair(currentFrame: ARFrame?)
+        -> (serverPos: simd_float3, serverQuat: simd_quatf, arCameraPose: simd_float4x4)?
+    {
+        guard let pose = localizedPose,
+              let px = pose.x, let py = pose.y, let pz = pose.z,
+              let qx = pose.qx, let qy = pose.qy, let qz = pose.qz, let qw = pose.qw,
+              let matchedAR = matchedARPose else { return nil }
+
+        let matchedPos = simd_float3(Float(px), Float(py), Float(pz))
+        let matchedQuat = simd_quatf(ix: Float(qx), iy: Float(qy), iz: Float(qz), r: Float(qw))
+
+        guard let frame = currentFrame else {
+            return (matchedPos, matchedQuat, matchedAR)
+        }
+        let currentAR = frame.camera.transform
+
+        // T_SC_match : server world ← server camera (matched 시점)
+        var T_SC_match = simd_float4x4(matchedQuat)
+        T_SC_match.columns.3 = simd_float4(matchedPos.x, matchedPos.y, matchedPos.z, 1)
+
+        // T_AW_from_SW : server world → ARKit world (matched 시점 페어로 정의)
+        let T_AW_from_SW = matchedAR
+            * CoordinateTransformer.rtabCameraToARKit
+            * T_SC_match.inverse
+
+        // 모션을 server world frame 으로 conjugation
+        let deltaAR = currentAR * matchedAR.inverse
+        let deltaSW = T_AW_from_SW.inverse * deltaAR * T_AW_from_SW
+
+        // 전진된 server camera pose
+        let T_SC_now = deltaSW * T_SC_match
+        let newPos = simd_float3(T_SC_now.columns.3.x, T_SC_now.columns.3.y, T_SC_now.columns.3.z)
+        let R_now = simd_float3x3(
+            simd_float3(T_SC_now.columns.0.x, T_SC_now.columns.0.y, T_SC_now.columns.0.z),
+            simd_float3(T_SC_now.columns.1.x, T_SC_now.columns.1.y, T_SC_now.columns.1.z),
+            simd_float3(T_SC_now.columns.2.x, T_SC_now.columns.2.y, T_SC_now.columns.2.z)
+        )
+        let newQuat = simd_quatf(R_now)
+
+        // diagnostic: 페어 propagation 후 server heading / position 변화량 로깅
+        let matchedHeading = serverHeadingDegrees(from: matchedQuat)
+        let propagatedHeading = serverHeadingDegrees(from: newQuat)
+        var yawDelta = propagatedHeading - matchedHeading
+        while yawDelta > 180 { yawDelta -= 360 }
+        while yawDelta < -180 { yawDelta += 360 }
+        let posDelta = simd_distance(matchedPos, newPos)
+        if abs(yawDelta) >= 0.5 || posDelta >= 0.05 {
+            print(String(format: "[BridgePair] match→now yawΔ=%.2f° posΔ=%.2fm",
+                         yawDelta, posDelta))
+        }
+
+        return (newPos, newQuat, currentAR)
+    }
+
     // MARK: - 경로 탐색
+
+    /// pathfinding 응답 steps 를 현재 측위 층의 prefix 까지만 잘라 반환.
+    /// 층 전환 step 이후의 다른 층 좌표가 그대로 들어와 RouteOverview 거리 점프 / AR 렌더링 비정상
+    /// 노드 위치를 유발하는 문제 방지. 잘려나간 후속 step 은 triggerFloorTransition 에서 재측위 후
+    /// pendingRemainingSteps 로 다시 흐른다.
+    /// - 정책:
+    ///   1) floor == nil OR steps.isEmpty → 필터 미적용, 원본 반환.
+    ///   2) step.floorLevel == nil 인 step → 직전 floor 와 같다고 가정하고 append 계속.
+    ///   3) step.floorLevel != floor 이고 result 비어있지 않음 → break (prefix 종료).
+    ///   4) 첫 step 부터 floor 가 다르면 비정상 → 경고 로그 + 빈 배열 반환.
+    private func currentFloorPrefix(_ steps: [PathStep], floor: Int?) -> [PathStep] {
+        guard let floor, !steps.isEmpty else { return steps }
+        var result: [PathStep] = []
+        for step in steps {
+            if let sf = step.floorLevel {
+                if sf == floor {
+                    result.append(step)
+                } else {
+                    if result.isEmpty {
+                        print("[V3-PATH] currentFloorPrefix: 첫 step 부터 floor 불일치 (step.floor=\(sf), localFloor=\(floor)) — 빈 배열 반환")
+                        return []
+                    }
+                    break
+                }
+            } else {
+                // floorLevel 미상 → 직전 floor 와 같다고 가정.
+                result.append(step)
+            }
+        }
+        if result.count != steps.count {
+            print("[V3-PATH] currentFloorPrefix: \(steps.count) → \(result.count) (floor=\(floor))")
+        }
+        return result
+    }
 
     // NOTE(B4): floorTransitions[] 는 detectFloorTransition 이 step 변화로 자동 처리 — 별도 매핑 불요.
     // 키워드 미스매치 발견 시 detectFloorTransition 의 stairsKeywords/elevatorKeywords 보강.
@@ -961,21 +1109,93 @@ class ARNavigationLogic {
                 switch result {
                 case .success(let resp):
                     let steps = resp.toPathSteps()
+                    // 현재 측위 층의 prefix 까지만 사용 — 층 전환 후 다른 층 좌표가 들어와 거리 점프/
+                    // 비정상 노드 위치 유발하는 버그 방지. 잘려나간 후속 step 은 floor transition 모달
+                    // 이후 재측위 시 새 pathfinding 으로 다시 흐른다.
+                    let prefixed = self.currentFloorPrefix(steps, floor: startFloorLevel)
                     self.lastStartSnapDistance = nil
-                    print("[V3-PATH] steps=\(steps.count), totalDistance=\(resp.totalDistance)m, floorTransitions=\(resp.floorTransitions?.count ?? 0)")
-                    self.drawPathFromSteps(steps, isRelocalizeRefresh: isRelocalizeRefresh)
-                    self.refreshFloorNavigationMap(routeSteps: steps,
-                                                   currentFrame: self.arSession?.currentFrame,
-                                                   isRelocalizeRefresh: isRelocalizeRefresh)
-                    if !isRelocalizeRefresh {
-                        self.dumpLocalizeDebug(rawSteps: resp.steps)
+                    print("[V3-PATH] steps raw=\(steps.count) prefixed=\(prefixed.count), totalDistance=\(resp.totalDistance)m, floorTransitions=\(resp.floorTransitions?.count ?? 0)")
+
+                    if isRelocalizeRefresh {
+                        // 주기 재측위 / PnP 보정 경로 — 기존 흐름 그대로 (이미 확인된 사용자라 게이트 우회).
+                        self.drawPathFromSteps(prefixed, isRelocalizeRefresh: true)
+                        self.refreshFloorNavigationMap(routeSteps: prefixed,
+                                                       currentFrame: self.arSession?.currentFrame,
+                                                       isRelocalizeRefresh: true)
+                        // steps[].position 좌표를 lookup multi-query 로 사용 → 경로 전체 영역 keyframe pack 받음.
+                        self.fetchBundleForPath(steps: prefixed, fallbackTranslation: translation, fallbackFloorLevel: startFloorLevel)
+                        return
                     }
-                    // steps[].position 좌표를 lookup multi-query 로 사용 → 경로 전체 영역 keyframe pack 받음.
-                    self.fetchBundleForPath(steps: steps, fallbackTranslation: translation, fallbackFloorLevel: startFloorLevel)
+
+                    // 출발지 확인 모달 + RouteOverview 는 "오직 첫 localize" 에만 노출.
+                    // 한 번 "안내 시작" 을 통과한 후엔 (layer transition restart / 사용자 재측위 등) 모달 우회.
+                    // raw steps 보관 — detectFloorTransition 의 prefix 끝 transition 케이스에서 다음 층 lookup.
+                    self.pendingRawSteps = steps
+                    if self.hasShownInitialNavigation {
+                        self.pendingFloorTransitionRestart = false
+                        self.drawPathFromSteps(prefixed, isRelocalizeRefresh: false)
+                        self.refreshFloorNavigationMap(routeSteps: prefixed,
+                                                       currentFrame: self.arSession?.currentFrame,
+                                                       isRelocalizeRefresh: false)
+                        self.dumpLocalizeDebug(rawSteps: resp.steps)
+                        self.fetchBundleForPath(steps: prefixed,
+                                                fallbackTranslation: translation,
+                                                fallbackFloorLevel: startFloorLevel)
+                        self.delegate?.setHUDVisible(true)
+                        self.delegate?.updateStatus("\(self.destinationName) 방향으로 이동하세요.", color: .white)
+                        if let mPose = self.matchedARPose {
+                            let c = mPose.columns.3
+                            self.lastPeriodicRelocalizeCameraPos = simd_float3(c.x, c.y, c.z)
+                        }
+                        self.startPeriodicRelocalize()
+                        self.startWallCenteringIfNeeded()
+                        return
+                    }
+                    // 일반 흐름 진입 — stale 플래그 클리어 (예: 층 전환 후 응답에 추가 층 전환 step 포함된 케이스).
+                    self.pendingFloorTransitionRestart = false
+
+                    // 초기 측위 + 첫 pathfinding 응답 — 게이트.
+                    // 실제 렌더링/HUD/주기 측위 시작은 사용자가 출발지 확인 모달에서 "확인" 을 눌러야 일어남.
+                    // RouteOverview 는 다층 전체(raw)를 보여줘야 함 — prefix 자르면 단일 층만 노출됨.
+                    self.pendingOverviewSteps = steps
+                    self.isAwaitingStartConfirmation = true
+                    self.pendingPostConfirmRender = { [weak self] in
+                        guard let self else { return }
+                        self.drawPathFromSteps(prefixed, isRelocalizeRefresh: false)
+                        self.refreshFloorNavigationMap(routeSteps: prefixed,
+                                                       currentFrame: self.arSession?.currentFrame,
+                                                       isRelocalizeRefresh: false)
+                        self.dumpLocalizeDebug(rawSteps: resp.steps)
+                        self.fetchBundleForPath(steps: prefixed,
+                                                fallbackTranslation: translation,
+                                                fallbackFloorLevel: startFloorLevel)
+                        self.delegate?.setHUDVisible(true)
+                        self.delegate?.updateStatus("\(self.destinationName) 방향으로 이동하세요.", color: .white)
+                        if let mPose = self.matchedARPose {
+                            let c = mPose.columns.3
+                            self.lastPeriodicRelocalizeCameraPos = simd_float3(c.x, c.y, c.z)
+                        }
+                        self.startPeriodicRelocalize()
+                        self.startWallCenteringIfNeeded()
+                    }
+
+                    // map cache 가 채워진 직후 nearestPOIName 결정 가능 → 모달 표시.
+                    self.refreshFloorNavigationMap(
+                        routeSteps: prefixed,
+                        currentFrame: self.arSession?.currentFrame,
+                        isRelocalizeRefresh: false,
+                        onMapReady: { [weak self] in
+                            guard let self, self.isAwaitingStartConfirmation else { return }
+                            let name = self.nearestPOIName()
+                            self.delegate?.showStartConfirmation(nearPoiName: name)
+                        }
+                    )
                 case .failure(let err):
                     let msg = String(describing: err)
                     // pathfinding 실패해도 사용자 좌표 1점으로 lookup fallback — 추적 측위는 가능하게
                     print("[V3-PATH] 실패 (\(msg)) — 사용자 좌표 단일 query 로 lookup fallback")
+                    // stale 플래그 클리어 — 다음 trial 일반 흐름.
+                    self.pendingFloorTransitionRestart = false
                     self.fetchBundleForPath(steps: [], fallbackTranslation: translation, fallbackFloorLevel: startFloorLevel)
                 }
             }
@@ -990,6 +1210,480 @@ class ARNavigationLogic {
         self.delegate?.showRouteCalculating(false)
         self.delegate?.setLoading(false)
         self.delegate?.updateStatus("\(self.destinationName) 방향으로 이동하세요.", color: .white)
+    }
+
+    // MARK: - 출발지 확인 모달 API
+
+    /// 현재 측위 좌표(localizedPose.x/y) 와 cache 된 floor map 의 destinations[] XY 거리가 가장 가까운 POI 이름.
+    /// destinations 가 없거나 좌표 결정 불가하면 nil. caller 측에서 nil/빈 문자열 fallback → "현재 위치가 맞나요?" 처리.
+    private func nearestPOIName() -> String? {
+        guard let pose = localizedPose, let pX = pose.x, let pY = pose.y else { return nil }
+        let resolvedFloorId = localizedFloorId ?? floorId
+        let resolvedAreaId = localizedAreaId ?? ""
+        let cacheKey = "\(resolvedFloorId)#\(resolvedAreaId)"
+        guard let map = floorMapCache[cacheKey],
+              let destinations = map.destinations,
+              !destinations.isEmpty else {
+            return nil
+        }
+
+        var bestName: String?
+        var bestDist = Double.greatestFiniteMagnitude
+        for dest in destinations {
+            guard let dx = dest.x, let dy = dest.y else { continue }
+            let ddx = dx - pX
+            let ddy = dy - pY
+            let d = sqrt(ddx * ddx + ddy * ddy)
+            if d < bestDist {
+                bestDist = d
+                if let n = dest.name, !n.isEmpty {
+                    bestName = n
+                } else if let l = dest.label, !l.isEmpty {
+                    bestName = l
+                } else {
+                    bestName = nil
+                }
+            }
+        }
+        if let n = bestName, !n.isEmpty { return n }
+        return nil
+    }
+
+    /// 출발지 확인 모달의 "확인" 버튼 콜백. 모달 dismiss + 전체 경로 안내 화면 표시.
+    /// 게이트(isAwaitingStartConfirmation) 는 startNavigation 호출 전까지 true 로 유지 — 더블탭 재진입 차단 보존.
+    /// 실제 렌더링은 pendingPostConfirmRender 에 그대로 보존, startNavigation 에서 실행.
+    func confirmStartLocation() {
+        guard isAwaitingStartConfirmation else { return }
+        // 게이트는 풀지 않음. pendingPostConfirmRender 도 보존.
+        delegate?.dismissStartConfirmation()
+        let items = makeRouteOverviewItems(steps: pendingOverviewSteps)
+        let total = computeTotalDistanceMeters(steps: pendingOverviewSteps)
+        delegate?.showRouteOverview(items: items, totalDistanceMeters: total, destinationName: destinationName)
+    }
+
+    /// "전체 경로 안내" 화면의 "안내 시작" 버튼 콜백. 보류된 렌더링/HUD/주기 측위 시작.
+    func startNavigation() {
+        guard isAwaitingStartConfirmation else { return }
+        isAwaitingStartConfirmation = false
+        hasShownInitialNavigation = true
+        let work = pendingPostConfirmRender
+        pendingPostConfirmRender = nil
+        pendingOverviewSteps = []
+        delegate?.dismissRouteOverview()
+        work?()
+    }
+
+    /// "전체 경로 안내" 화면의 닫기/취소 콜백. 게이트 해제 + 새 trial 진입 준비 + 사용자에게 재 스캔 안내.
+    /// cancelStartConfirmation 과 동일한 UI 복귀 흐름이지만 dismissRouteOverview 를 호출.
+    func cancelRouteOverview() {
+        guard isAwaitingStartConfirmation else { return }
+        isAwaitingStartConfirmation = false
+        hasShownInitialNavigation = false
+        pendingPostConfirmRender = nil
+        pendingOverviewSteps = []
+        trialNumber += 1
+        resetForNewTrial()
+        delegate?.dismissRouteOverview()
+        delegate?.setHUDVisible(false)
+        delegate?.hideFloorNavigationMap()
+        delegate?.setLoading(false)
+        delegate?.showRouteCalculating(false)
+        delegate?.updateStatus("다시 한번 주변을 스캔해 주세요", color: .white)
+        delegate?.resetLocateButtonLabel()
+        delegate?.setLocateButtonVisible(true)
+    }
+
+    /// 출발지 확인 모달의 "취소" 버튼 콜백. 게이트 해제 + 새 trial 진입 준비 + 사용자에게 재 스캔 안내.
+    func cancelStartConfirmation() {
+        guard isAwaitingStartConfirmation else { return }
+        isAwaitingStartConfirmation = false
+        hasShownInitialNavigation = false
+        pendingPostConfirmRender = nil
+        pendingOverviewSteps = []
+        trialNumber += 1
+        resetForNewTrial()
+        delegate?.dismissStartConfirmation()
+        delegate?.setHUDVisible(false)
+        delegate?.hideFloorNavigationMap()
+        delegate?.setLoading(false)
+        delegate?.showRouteCalculating(false)
+        delegate?.updateStatus("다시 한번 주변을 스캔해 주세요", color: .white)
+        delegate?.resetLocateButtonLabel()
+        delegate?.setLocateButtonVisible(true)
+    }
+
+    // MARK: - RouteOverview 헬퍼
+
+    /// 주어진 step 이 층 이동(계단/엘리베이터) step 인지 판정.
+    /// - instruction 키워드(STAIRS/STAIRCASE/ELEVATOR/ST-/EV-/계단/엘리베이터) 매칭 OR
+    /// - navigationActionKind 가 stairsUp/stairsDown/elevator
+    /// 둘 중 하나라도 만족하면 true.
+    private func isTransitionStep(_ step: PathStep, action: NavigationActionKind) -> Bool {
+        switch action {
+        case .stairsUp, .stairsDown, .elevator: return true
+        default: break
+        }
+        guard let instr = step.instruction, !instr.isEmpty else { return false }
+        let upper = instr.uppercased()
+        let keywords = ["TAKE_STAIRS", "STAIRS", "STAIRCASE", "ST-",
+                        "TAKE_ELEVATOR", "ELEVATOR", "EV-",
+                        "계단", "엘리베이터"]
+        return keywords.contains { upper.contains($0) || instr.contains($0) }
+    }
+
+    /// pathfinding steps 를 RouteOverviewItem 배열로 변환. [origin] + step rows + [destination].
+    /// - origin: 첫 step 의 floorLevel 사용.
+    /// - 각 step row: navigationActionKind 재사용. instruction 빈 경우 action 기반 한국어 fallback.
+    /// - distanceMeters: 직전 valid position 으로부터의 XY 유클리드 거리(Z 무시).
+    ///   단, 직전 step 과 floorLevel 이 다르면 (= 층 전환 경계) 거리 0 (UI 상 hidden).
+    /// - destination: 마지막 valid position 까지의 거리(없으면 0). raw 전체를 받기 때문에 마지막 step 은
+    ///   최종 목적지 floor 노드.
+    /// - steps.isEmpty → [origin, destination] 2행만 fallback.
+    private func makeRouteOverviewItems(steps: [PathStep]) -> [RouteOverviewItem] {
+        var items: [RouteOverviewItem] = []
+
+        // origin
+        let originFloor: Int? = steps.first?.floorLevel
+        items.append(RouteOverviewItem(
+            kind: .origin,
+            action: .unknown,
+            instruction: "현재 위치",
+            distanceMeters: 0,
+            floorLevel: originFloor
+        ))
+
+        // step rows
+        var prevPos: (Double, Double)? = nil
+        var prevFloor: Int? = nil
+        for (i, s) in steps.enumerated() {
+            let action = Self.navigationActionKind(steps: steps, at: i)
+            // 거리: 직전 valid position 에서 현재 step 의 (x, y) 까지.
+            // 단, 직전 step 과 floorLevel 이 다르면(= 층 경계) 거리 0 (UI 상 hidden).
+            var dist: Double = 0
+            if let sx = s.position?.x, let sy = s.position?.y {
+                if let (px, py) = prevPos {
+                    let isFloorBoundary: Bool = {
+                        if let pf = prevFloor, let sf = s.floorLevel, pf != sf { return true }
+                        return false
+                    }()
+                    if isFloorBoundary {
+                        dist = 0
+                    } else {
+                        let dx = sx - px
+                        let dy = sy - py
+                        dist = sqrt(dx * dx + dy * dy)
+                    }
+                }
+                prevPos = (sx, sy)
+            }
+            if let sf = s.floorLevel { prevFloor = sf }
+            // instruction: turn 은 인근 POI 결합, 계단은 노드명 결합, 나머지는 action fallback.
+            // 단, 직전 step 이 같은 transition (예: 계단 진입 → 계단 도착) 인 경우 두 번째 행은
+            // "{도착 층}층 도착" 같은 통합 문구로 자연스럽게 표시.
+            let prev: PathStep? = (i > 0) ? steps[i - 1] : nil
+            let instr: String = {
+                if let prev,
+                   isTransitionStep(prev, action: Self.navigationActionKind(steps: steps, at: i - 1)),
+                   isTransitionStep(s, action: action),
+                   let arrivedFloor = s.floorLevel {
+                    return "\(arrivedFloor)층 도착"
+                }
+                return contextualInstructionText(
+                    for: action,
+                    step: s,
+                    previousStep: prev,
+                    floorLevel: s.floorLevel ?? localizedFloorLevel
+                )
+            }()
+            items.append(RouteOverviewItem(
+                kind: .step,
+                action: action,
+                instruction: instr,
+                distanceMeters: dist,
+                floorLevel: s.floorLevel
+            ))
+        }
+
+        // destination — raw 전체를 받기 때문에 마지막 step 은 최종 목적지 floor 노드.
+        // (기존 isTransitionTail 가드는 prefix 가 잘려 transition step 이 tail 인 경우만 해당했고,
+        //  raw 입력으로는 항상 destination 행을 표시해야 한다.)
+        let destFloor: Int? = steps.last?.floorLevel
+        items.append(RouteOverviewItem(
+            kind: .destination,
+            action: .unknown,
+            instruction: destinationName,
+            distanceMeters: 0,
+            floorLevel: destFloor
+        ))
+
+        return items
+    }
+
+    /// steps[i-1].position ↔ steps[i].position XY 유클리드 거리 합(Z 무시). 좌표 nil step 은 skip하고 직전 valid 유지.
+    /// 단, 직전 step 과 floorLevel 이 다르면(= 층 경계) 합산 제외 — 다층 raw 경로에서 가짜 거리 점프 방지.
+    private func computeTotalDistanceMeters(steps: [PathStep]) -> Double {
+        var total: Double = 0
+        var prevPos: (Double, Double)? = nil
+        var prevFloor: Int? = nil
+        for s in steps {
+            guard let sx = s.position?.x, let sy = s.position?.y else { continue }
+            if let (px, py) = prevPos {
+                let sameFloor: Bool = {
+                    if let pf = prevFloor, let sf = s.floorLevel { return pf == sf }
+                    return true   // 둘 중 하나라도 nil 이면 직전 floor 와 같다고 가정.
+                }()
+                if sameFloor {
+                    let dx = sx - px
+                    let dy = sy - py
+                    total += sqrt(dx * dx + dy * dy)
+                }
+            }
+            prevPos = (sx, sy)
+            if let sf = s.floorLevel { prevFloor = sf }
+        }
+        return total
+    }
+
+    /// NavigationActionKind → 한국어 표시 문구. RouteOverview 에서도 동일 매핑 사용.
+    /// RouteOverviewStepCell.koreanInstruction(for:) 과 1:1 동기화 유지할 것.
+    private static func fallbackInstructionText(for action: NavigationActionKind) -> String {
+        switch action {
+        case .straight: return "직진"
+        case .turnLeft: return "좌회전"
+        case .turnRight: return "우회전"
+        case .turnSlightLeft: return "좌측 방향"
+        case .turnSlightRight: return "우측 방향"
+        case .uturn: return "유턴"
+        case .stairsUp: return "계단으로 위층 이동"
+        case .stairsDown: return "계단으로 아래층 이동"
+        case .elevator: return "엘리베이터 이용"
+        case .arrive: return "목적지 도착"
+        case .unknown: return "이동"
+        }
+    }
+
+    // MARK: - RouteOverview instruction 문맥 합성
+
+    /// step 에 따라 POI/계단 문맥을 합성한 instruction 텍스트 생성.
+    /// - turnLeft/turnRight: 3m 이내 POI(transition 제외) 발견 시 "{name} 앞에서/지나쳐서 좌/우회전".
+    /// - stairsUp/stairsDown: 계단 노드명 발견 시 "{name}(계단)으로 위/아래층 이동".
+    /// - 그 외/매칭 실패: fallbackInstructionText.
+    private func contextualInstructionText(
+        for action: NavigationActionKind,
+        step: PathStep,
+        previousStep: PathStep?,
+        floorLevel: Int?
+    ) -> String {
+        switch action {
+        case .turnLeft, .turnRight:
+            guard let poi = findNearestPOI(
+                at: step.position,
+                floorLevel: floorLevel,
+                maxDistance: 3.0,
+                excludingTransitions: true
+            ) else {
+                return Self.fallbackInstructionText(for: action)
+            }
+            let rel = relation(step: step, previousStep: previousStep, poiX: poi.x, poiY: poi.y)
+            let turnText: String = (action == .turnLeft) ? "좌회전" : "우회전"
+            switch rel {
+            case .before:
+                return "\(poi.name) 앞에서 \(turnText)"
+            case .past:
+                return "\(poi.name) 지나쳐서 \(turnText)"
+            }
+        case .stairsUp, .stairsDown:
+            guard let name = findTransitionName(forStep: step, floorLevel: floorLevel) else {
+                return Self.fallbackInstructionText(for: action)
+            }
+            let direction: String = (action == .stairsUp) ? "위층" : "아래층"
+            let label: String = name.contains("계단") ? name : "\(name) 계단"
+            return "\(label)으로 \(direction) 이동"
+        default:
+            return Self.fallbackInstructionText(for: action)
+        }
+    }
+
+    /// POI 와 turn step 의 진행 방향 상 위치 관계.
+    /// - before: turn 직전(아직 POI 를 지나치지 않음)
+    /// - past: POI 를 지나친 직후
+    private enum POIRelation {
+        case before
+        case past
+    }
+
+    /// floorMapCache 의 destinations[] 중 step.position 의 XY 거리 ≤ maxDistance 인 가장 가까운 POI.
+    /// excludingTransitions=true 면 isTransitionDestination 판정된 항목 제외.
+    /// cache miss / position nil / floorLevel mismatch / 이름 빈 destination 만 → nil.
+    private func findNearestPOI(
+        at position: Position?,
+        floorLevel: Int?,
+        maxDistance: Double,
+        excludingTransitions: Bool
+    ) -> (name: String, x: Double, y: Double, distance: Double)? {
+        guard let pos = position, let px = pos.x, let py = pos.y else { return nil }
+        let resolvedFloorId = localizedFloorId ?? floorId
+        let resolvedAreaId = localizedAreaId ?? ""
+        let cacheKey = "\(resolvedFloorId)#\(resolvedAreaId)"
+        guard let map = floorMapCache[cacheKey] else { return nil }
+        if let target = floorLevel, map.floorLevel != target {
+            return nil
+        }
+        guard let destinations = map.destinations, !destinations.isEmpty else { return nil }
+
+        var best: (name: String, x: Double, y: Double, distance: Double)?
+        for dest in destinations {
+            guard let dx = dest.x, let dy = dest.y else { continue }
+            let nameCandidate: String? = {
+                if let n = dest.name, !n.isEmpty { return n }
+                if let l = dest.label, !l.isEmpty { return l }
+                return nil
+            }()
+            guard let displayName = nameCandidate else { continue }
+            if excludingTransitions && Self.isTransitionDestination(dest) { continue }
+            let ddx = dx - px
+            let ddy = dy - py
+            let d = sqrt(ddx * ddx + ddy * ddy)
+            if d > maxDistance { continue }
+            if best == nil || d < best!.distance {
+                best = (displayName, dx, dy, d)
+            }
+        }
+        return best
+    }
+
+    /// 계단/엘리베이터/리프트 등 transition 성 destination 판정.
+    /// - category 우선 (STAIRS/STAIR/ELEVATOR/LIFT 포함).
+    /// - category 빈 경우 name/label 키워드(계단/엘리베이터/Stair/Elevator/EV) 로 fallback.
+    private static func isTransitionDestination(_ dest: FloorMapDestination) -> Bool {
+        if let category = dest.category, !category.isEmpty {
+            let upper = category.uppercased()
+            if upper.contains("STAIR") || upper.contains("ELEVATOR") || upper.contains("LIFT") {
+                return true
+            }
+            return false
+        }
+        let label = (dest.name?.isEmpty == false ? dest.name : dest.label) ?? ""
+        if label.isEmpty { return false }
+        let upper = label.uppercased()
+        if label.contains("계단") || label.contains("엘리베이터") { return true }
+        if upper.contains("STAIR") || upper.contains("ELEVATOR") || upper.contains("EV") { return true }
+        return false
+    }
+
+    /// 계단/엘리베이터 step 의 노드 이름을 connectors/destinations 에서 lookup.
+    /// 1순위: step.nodeId 와 일치하는 connector.name
+    /// 2순위: step.position 과 connector.x/y 거리 ≤ 1.0m 인 최근접 connector.name
+    /// 3순위: destinations 중 transition 성 항목 nodeId/좌표 매칭
+    /// 실패 → nil.
+    private func findTransitionName(forStep step: PathStep, floorLevel: Int?) -> String? {
+        let resolvedFloorId = localizedFloorId ?? floorId
+        let resolvedAreaId = localizedAreaId ?? ""
+        let cacheKey = "\(resolvedFloorId)#\(resolvedAreaId)"
+        guard let map = floorMapCache[cacheKey] else { return nil }
+        if let target = floorLevel, map.floorLevel != target {
+            return nil
+        }
+
+        // 1순위: connector.routeNodeId == step.nodeId
+        if let connectors = map.connectors, let nodeId = step.nodeId, !nodeId.isEmpty {
+            if let match = connectors.first(where: { ($0.routeNodeId ?? "") == nodeId }) {
+                if let n = match.name, !n.isEmpty { return n }
+            }
+        }
+
+        // 2순위: connector 좌표 거리 ≤ 1.0m
+        if let connectors = map.connectors,
+           let sx = step.position?.x, let sy = step.position?.y {
+            var best: (name: String, distance: Double)?
+            for c in connectors {
+                guard let cx = c.x, let cy = c.y else { continue }
+                guard let n = c.name, !n.isEmpty else { continue }
+                let dx = cx - sx
+                let dy = cy - sy
+                let d = sqrt(dx * dx + dy * dy)
+                if d > 1.0 { continue }
+                if best == nil || d < best!.distance {
+                    best = (n, d)
+                }
+            }
+            if let b = best { return b.name }
+        }
+
+        // 3순위: destinations 중 transition 성 → nodeId / 좌표 매칭
+        if let destinations = map.destinations {
+            // nodeId 매칭 (PathStep.nodeId 와 dest.routeNodeId)
+            if let nodeId = step.nodeId, !nodeId.isEmpty {
+                if let match = destinations.first(where: {
+                    Self.isTransitionDestination($0) && ($0.routeNodeId ?? "") == nodeId
+                }) {
+                    if let n = match.name, !n.isEmpty { return n }
+                    if let l = match.label, !l.isEmpty { return l }
+                }
+            }
+            // 좌표 매칭 (≤ 1.0m)
+            if let sx = step.position?.x, let sy = step.position?.y {
+                var best: (name: String, distance: Double)?
+                for d in destinations where Self.isTransitionDestination(d) {
+                    guard let dx = d.x, let dy = d.y else { continue }
+                    let nameCandidate: String? = {
+                        if let n = d.name, !n.isEmpty { return n }
+                        if let l = d.label, !l.isEmpty { return l }
+                        return nil
+                    }()
+                    guard let n = nameCandidate else { continue }
+                    let ex = dx - sx
+                    let ey = dy - sy
+                    let dist = sqrt(ex * ex + ey * ey)
+                    if dist > 1.0 { continue }
+                    if best == nil || dist < best!.distance {
+                        best = (n, dist)
+                    }
+                }
+                if let b = best { return b.name }
+            }
+        }
+
+        return nil
+    }
+
+    /// turn step 진행 방향 기준 POI 의 위치 관계 판정.
+    /// - T = step.position, P = previousStep.position (nil 이면 localizedPose 폴백, 둘 다 nil → .before)
+    /// - d = T - P, q = POI - P
+    /// - |d|^2 ≤ 0.01 또는 |d| ≤ 2.0 → .before 단일화
+    /// - t = (q·d) / |d|^2: t < 0.7 → .past, ≥ 0.7 → .before
+    private func relation(
+        step: PathStep,
+        previousStep: PathStep?,
+        poiX: Double,
+        poiY: Double
+    ) -> POIRelation {
+        guard let tx = step.position?.x, let ty = step.position?.y else { return .before }
+
+        let prevXY: (Double, Double)? = {
+            if let px = previousStep?.position?.x, let py = previousStep?.position?.y {
+                return (px, py)
+            }
+            if let pose = localizedPose, let px = pose.x, let py = pose.y {
+                return (px, py)
+            }
+            return nil
+        }()
+        guard let (px, py) = prevXY else { return .before }
+
+        let dx = tx - px
+        let dy = ty - py
+        let dLenSq = dx * dx + dy * dy
+        if dLenSq <= 0.01 { return .before }
+        let dLen = sqrt(dLenSq)
+        if dLen <= 2.0 { return .before }
+
+        let qx = poiX - px
+        let qy = poiY - py
+        let s = (qx * dx + qy * dy) / dLen
+        let t = s / dLen
+        if t < 0.7 { return .past }
+        return .before
     }
 
     // MARK: - AR 경로 렌더링 (PathChevron 시스템 — drawPathFromSteps 가 직접 PathChevronController 호출)
@@ -1010,6 +1704,31 @@ class ARNavigationLogic {
 
     // MARK: - 층 이동 인터렉션
 
+    /// pendingRawSteps 에서 cur step 다음 step 의 floorLevel 을 찾는다. nodeId 우선 매칭, 좌표 1m 폴백.
+    /// prefix 끝의 transition step 이라 nxt 가 nil 일 때 호출. raw 가 비어있거나 매칭 실패면 nil.
+    private func lookupNextFloorFromRaw(after cur: PathStep) -> Int? {
+        guard !pendingRawSteps.isEmpty else { return nil }
+        // nodeId 매칭
+        if let nodeId = cur.nodeId,
+           let idx = pendingRawSteps.firstIndex(where: { $0.nodeId == nodeId }),
+           idx + 1 < pendingRawSteps.count {
+            return pendingRawSteps[idx + 1].floorLevel
+        }
+        // 좌표 1m 폴백
+        if let cx = cur.position?.x, let cy = cur.position?.y {
+            for (idx, s) in pendingRawSteps.enumerated() {
+                if let sx = s.position?.x, let sy = s.position?.y {
+                    let dx = sx - cx, dy = sy - cy
+                    if sqrt(dx * dx + dy * dy) < 1.0,
+                       idx + 1 < pendingRawSteps.count {
+                        return pendingRawSteps[idx + 1].floorLevel
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
     /// 현재 step (또는 다음 step) 이 층 이동 노드(계단/엘리베이터)인지 감지.
     /// - 매칭 기준: floorLevel 변화 OR instruction 키워드 (TAKE_STAIRS / STAIRS / 계단 / ST- / TAKE_ELEVATOR / ELEVATOR / 엘리베이터 / EV-)
     /// - `cameraPos` 가 주어지면 trigger step (= stairs/elevator 노드) 까지 AR 거리가 `floorTransitionTriggerDistance` 이내일 때만 트리거.
@@ -1024,7 +1743,8 @@ class ARNavigationLogic {
         let combined = curInstr + " " + nxtInstr
 
         // "ST-A1", "ST-B2" 등 서버 계단 노드 식별자 prefix 매칭. "Start" 와 충돌 회피 위해 hyphen 포함.
-        let stairsKeywords = ["TAKE_STAIRS", "STAIRS", "계단", "ST-"]
+        // "STAIRCASE:A" 형태도 매칭 (서버 instruction 의 노드명 변형).
+        let stairsKeywords = ["TAKE_STAIRS", "STAIRCASE", "STAIRS", "계단", "ST-"]
         let elevatorKeywords = ["TAKE_ELEVATOR", "ELEVATOR", "엘리베이터", "EV-"]
 
         let hasStairs = stairsKeywords.contains { combined.contains($0) }
@@ -1073,9 +1793,11 @@ class ARNavigationLogic {
             type = "STAIRS"
         }
 
-        // targetFloor: nxt 있으면 nxt 의 floor, 없으면 cur 의 floor (stairs/elevator step 자체가 새 층 노드일 수 있음).
-        let targetFloor = nxt?.floorLevel ?? cur.floorLevel
-        return (type, targetFloor)
+        // targetFloor: nxt 있으면 nxt 의 floor. 없으면(prefix 끝이 transition step) raw 응답에서
+        // 동일 nodeId 또는 좌표 매칭으로 다음 step floor 찾기 — 그래야 "현재 층" 이 잘못 노출되지 않음.
+        // raw 도 못 찾으면 마지막 fallback 으로 cur.floorLevel.
+        let nxtFloor: Int? = nxt?.floorLevel ?? lookupNextFloorFromRaw(after: cur) ?? cur.floorLevel
+        return (type, nxtFloor)
     }
 
     /// cached floor map 들의 connectors[].stops[] 에서 `transitionType` 과 `targetFloor` 에 매칭하는
@@ -1102,20 +1824,17 @@ class ARNavigationLogic {
 
     private func triggerFloorTransition(type: String, targetFloor: Int?, currentStepIdx: Int) {
         hasActiveFloorTransition = true
+        lastFloorTransitionTriggerAt = CACurrentMediaTime()
 
-        // 잔여 steps 추출
+        // 잔여 steps 추출. prefix 끝(예: keyframe prefix drop 으로 transition step 이 마지막)에
+        // transition step 이 있는 경우 remaining 이 비어있을 수 있으나, 이는 도착이 아닌 정상 층 이동.
+        // restartFromFloorTransition 의 새 측위 + pathfinding 이 새 prefix 를 채워주므로 폴백 불필요.
+        // remaining.isEmpty 폴백을 두면 매 1Hz tick 마다 showArrivalNotification() 이 반복 호출돼 깜빡임 발생.
         let remaining: [PathStep]
         if currentStepIdx + 1 < lastPathSteps.count {
             remaining = Array(lastPathSteps[(currentStepIdx + 1)...])
         } else {
             remaining = []
-        }
-
-        // 잔여 step이 비어있으면 도착 처리로 폴백
-        if remaining.isEmpty {
-            hasActiveFloorTransition = false
-            delegate?.showArrivalNotification()
-            return
         }
 
         pendingRemainingSteps = remaining
@@ -1144,6 +1863,10 @@ class ARNavigationLogic {
     func restartFromFloorTransition() {
         guard hasActiveFloorTransition else { return }
         delegate?.hideFloorTransition()
+        // 잔존 모달 안전 닫기 — 층 전환 직전 사용자가 출발지 확인/RouteOverview 를 다시 열어두는 흐름은
+        // 없지만, 외부 트리거(자동화/디버그) 로 띄워져 있을 경우 흐름 일관성 위해 명시적 dismiss.
+        delegate?.dismissStartConfirmation()
+        delegate?.dismissRouteOverview()
 
         // 기존 노드 정리
         pathChevronController.clear()
@@ -1167,6 +1890,7 @@ class ARNavigationLogic {
 
         hasActiveFloorTransition = false
         isFloorTransitionRestart = true
+        pendingFloorTransitionRestart = true
 
         // 재스캔 안내 UI 복귀 + 캡처 재시작
         delegate?.setLocateButtonVisible(false)
@@ -1318,6 +2042,9 @@ class ARNavigationLogic {
         let floorIdHint: String? = {
             if let f = localizedFloorId, !f.isEmpty { return f }
             if let f = pendingTargetFloorId, !f.isEmpty { return f }
+            // 층 전환 후 lookup 실패한 경우엔 옛 시작층(userCurrentFloorId) hint 금지 — wrong-match 방지.
+            // 차라리 nil 로 두고 서버 ANY 매칭에 위임한다.
+            if pendingFloorTransitionRestart { return nil }
             return (userCurrentFloorId?.isEmpty == false) ? userCurrentFloorId : nil
         }()
         print("[PeriodicV3] V3 측위 호출 — images=\(images.count) depths=0")
@@ -1461,13 +2188,83 @@ class ARNavigationLogic {
 
         let prevTranslation = simd_float3(Float(px), Float(py), Float(pz))
         let newTranslation = translation
-
-        // 큰 변화 감지 — blend 우회 판정용 (blend 적용 전 미리 산출)
-        let dxPre = newTranslation.x - prevTranslation.x
-        let dyPre = newTranslation.y - prevTranslation.y
-        let dzPre = newTranslation.z - prevTranslation.z
-        let deltaTranslationM = sqrt(dxPre*dxPre + dyPre*dyPre + dzPre*dzPre)
         let prevQuat = simd_quatf(ix: Float(pqx), iy: Float(pqy), iz: Float(pqz), r: Float(pqw))
+
+        // 비교 baseline 을 stale prev 가 아니라 "ARKit motion 으로 propagate 된 prev" 로 잡는다.
+        // stale prev 와 비교하면 사용자 walked distance 가 그대로 deltaTranslation 에 들어가
+        // 정상 응답도 server/AR delta mismatch 또는 hard-set 으로 빠짐. propagated baseline 이면
+        // delta = 순수 (drift + 측위 noise + wrong-match) 라 가드가 본래 목적대로 작동.
+        // prevMatchedARPoseSnapshot 이 nil 인 경우 (첫 호출 등) propagation 생략 → prev 그대로 사용.
+        let propagated: (pos: simd_float3, quat: simd_quatf) = {
+            guard let prevMatchedAR = prevMatchedARPoseSnapshot else {
+                return (prevTranslation, prevQuat)
+            }
+            return Self.propagateServerPose(
+                prevPos: prevTranslation,
+                prevQuat: prevQuat,
+                prevMatchedAR: prevMatchedAR,
+                targetMatchedAR: newMatchedARPose
+            )
+        }()
+
+        // deltaTranslationM / deltaRotationDeg 는 propagated 기준 — drift+noise+wrong-match 신호만 추출.
+        let dxPre = newTranslation.x - propagated.pos.x
+        let dyPre = newTranslation.y - propagated.pos.y
+        let dzPre = newTranslation.z - propagated.pos.z
+        let deltaTranslationM = sqrt(dxPre*dxPre + dyPre*dyPre + dzPre*dzPre)
+        let deltaRotationDeg = Self.rotationDeltaDegrees(from: propagated.quat, to: quat)
+
+        guard deltaRotationDeg <= periodicRelocalizeMaxRotationDeltaDeg else {
+            print(String(format: "[PeriodicV3] rotation delta %.1f° > %.1f° (propagated 기준) — 결과 무시",
+                         deltaRotationDeg, periodicRelocalizeMaxRotationDeltaDeg))
+            self.dumpPeriodicRelocalizeReject(
+                response: response,
+                capturedImages: capturedImages,
+                capturedPoses: capturedPoses,
+                prevLocalizedPose: prevLocalizedPoseSnapshot,
+                prevMatchedARPose: prevMatchedARPoseSnapshot,
+                reason: "rotation_delta_above_threshold"
+            )
+            return
+        }
+
+        // server/AR delta mismatch 가드는 propagated baseline 도입으로 redundant.
+        // (propagation 이 AR motion 을 이미 흡수했으므로 deltaTranslationM 자체가 server↔AR 일관성 신호)
+
+        // T_AW_from_SW 회전 일관성 가드.
+        // (matchedAR · M · T_SC.inverse) 의 회전이 이전 페어 대비 크게 흔들리면 wrong-match.
+        // 실측 케이스(15:41:12): conf=0.77, match=147 이라 다른 가드 통과했지만 R 가 18° 흔들려 path 가 우측으로 밀림.
+        if let prevMatchedARPoseSnapshot, let prevPose = prevLocalizedPoseSnapshot,
+           let ppx = prevPose.x, let ppy = prevPose.y, let ppz = prevPose.z,
+           let ppqx = prevPose.qx, let ppqy = prevPose.qy, let ppqz = prevPose.qz, let ppqw = prevPose.qw {
+            let prevServerQuat = simd_quatf(ix: Float(ppqx), iy: Float(ppqy), iz: Float(ppqz), r: Float(ppqw))
+            let R_prev = Self.computeARFromServerRotation(serverQuat: prevServerQuat,
+                                                          serverPos: simd_float3(Float(ppx), Float(ppy), Float(ppz)),
+                                                          arCameraPose: prevMatchedARPoseSnapshot)
+            let R_new = Self.computeARFromServerRotation(serverQuat: quat,
+                                                         serverPos: newTranslation,
+                                                         arCameraPose: newMatchedARPose)
+            let qPrev = simd_quatf(R_prev)
+            let qNew = simd_quatf(R_new)
+            let diffQuat = qNew * qPrev.inverse
+            let realClamped = min(1.0, abs(diffQuat.real))
+            let angleRad = 2.0 * acos(realClamped)
+            let angleDeg = Float(angleRad * 180.0 / .pi)
+            if angleDeg > periodicRelocalizeMaxTransformRotationDeltaDeg {
+                print(String(format: "[PeriodicV3] transform rotation inconsistent — %.1f° > %.1f°. 결과 무시",
+                             angleDeg, periodicRelocalizeMaxTransformRotationDeltaDeg))
+                self.dumpPeriodicRelocalizeReject(
+                    response: response,
+                    capturedImages: capturedImages,
+                    capturedPoses: capturedPoses,
+                    prevLocalizedPose: prevLocalizedPoseSnapshot,
+                    prevMatchedARPose: prevMatchedARPoseSnapshot,
+                    reason: "transform_rotation_inconsistent"
+                )
+                return
+            }
+        }
+
         let useHardSet = deltaTranslationM > periodicRelocalizeHardSetThresholdM
         let appliedAlpha: Float = useHardSet ? 1.0 : periodicRelocalizeBlendAlpha
 
@@ -1633,6 +2430,12 @@ class ARNavigationLogic {
             return simd_float3(m.columns.3.x, m.columns.3.y, m.columns.3.z)
         }()
 
+        let cameraComparison = Self.makeCameraForwardComparison(
+            matchedARPose: newMatchedARPose,
+            currentARPose: arSession?.currentFrame?.camera.transform,
+            serverPoseQuat: response.pose.rotationQuaternion
+        )
+
         let snapshot = LocalizeDebugLogger.PeriodicSnapshot(
             capturedImages: capturedImages,
             capturedARPoses: capturedPoses,
@@ -1650,6 +2453,11 @@ class ARNavigationLogic {
             deltaTranslationM: deltaT,
             deltaRotationDeg: deltaRotDeg,
             arCameraPosAtCapture: arCamPos,
+            arCameraForwardAtCapture: cameraComparison.forwardAtCapture,
+            arCameraPosCurrent: cameraComparison.posCurrent,
+            arCameraForwardCurrent: cameraComparison.forwardCurrent,
+            serverPoseForwardInServerWorld: cameraComparison.serverForwardInServerWorld,
+            captureToCurrentARRotationDeg: cameraComparison.captureToCurrentRotDeg,
             steps: self.lastPathSteps,
             transformedStepsByPrev: transformedByPrev,
             transformedStepsByNew: transformedByNew,
@@ -1722,6 +2530,17 @@ class ARNavigationLogic {
             return simd_float3(m.columns.3.x, m.columns.3.y, m.columns.3.z)
         }()
 
+        // reject 케이스에서 capturedPoses 가 비면 newMatchedARPose 는 identity placeholder.
+        // 그 경우 forward / rotation 비교는 무의미하므로 nil 로 넘김.
+        let matchedARPoseForComparison: simd_float4x4? =
+            capturedPoses.indices.contains(arPoseIndex) ? capturedPoses[arPoseIndex] : nil
+
+        let cameraComparison = Self.makeCameraForwardComparison(
+            matchedARPose: matchedARPoseForComparison,
+            currentARPose: arSession?.currentFrame?.camera.transform,
+            serverPoseQuat: response.pose.rotationQuaternion
+        )
+
         let snapshot = LocalizeDebugLogger.PeriodicSnapshot(
             capturedImages: capturedImages,
             capturedARPoses: capturedPoses,
@@ -1739,6 +2558,11 @@ class ARNavigationLogic {
             deltaTranslationM: deltaT,
             deltaRotationDeg: deltaRotDeg,
             arCameraPosAtCapture: arCamPos,
+            arCameraForwardAtCapture: cameraComparison.forwardAtCapture,
+            arCameraPosCurrent: cameraComparison.posCurrent,
+            arCameraForwardCurrent: cameraComparison.forwardCurrent,
+            serverPoseForwardInServerWorld: cameraComparison.serverForwardInServerWorld,
+            captureToCurrentARRotationDeg: cameraComparison.captureToCurrentRotDeg,
             steps: self.lastPathSteps,
             transformedStepsByPrev: transformedByPrev,
             transformedStepsByNew: transformedByNew,
@@ -1928,12 +2752,17 @@ class ARNavigationLogic {
             let pStr = s.position.map { p in "(\(p.x ?? -999),\(p.y ?? -999),\(p.z ?? -999))" } ?? "nil"
             print("[NAV]  [\(i)] floor=\(s.floorLevel ?? -1) node=\(s.nodeId ?? "?") pos=\(pStr) kind=\(kind) instruction=\"\(s.instruction ?? "")\"")
         }
-        guard let arPose = matchedARPose, let pose = localizedPose else { return }
-
-        let serverPos = simd_float3(Float(pose.x ?? 0), Float(pose.y ?? 0), Float(pose.z ?? 0))
-        let input = routeTransformInput(serverPosition: serverPos, pose: pose, arPose: arPose)
-        let floorY = pathFloorY(arPose: arPose)
-        print("[PathTransform] using CoordinateTransformer serverOrigin=\(serverPos)")
+        // matched 시점 페어 대신 현재 카메라 시점으로 전진된 페어 사용 — chevron / destination 위치를
+        // "지금" ARKit world 기준으로 anchor. matchedARPose / localizedPose 만 있을 때 (currentFrame nil)
+        // 는 매칭 시점 페어 그대로 fallback.
+        guard let bridge = bridgePosePair(currentFrame: arSession?.currentFrame) else { return }
+        let input = CoordinateTransformer.Input(
+            serverPosition: bridge.serverPos,
+            serverQuaternion: bridge.serverQuat,
+            arCameraPose: bridge.arCameraPose
+        )
+        let floorY = pathFloorY(arPose: bridge.arCameraPose)
+        print("[PathTransform] using CoordinateTransformer serverOrigin=\(bridge.serverPos)")
 
         // 현재 측위된 floor 의 step 만 필터해서 chevron 분포. 층 전환 step 은 별도 모달이 담당.
         let curFloor = localizedFloorLevel
@@ -1963,14 +2792,23 @@ class ARNavigationLogic {
 
         // 도착 감지용 destination AR 좌표 갱신. 매 drawPathFromSteps 호출마다 최신 값으로 set
         // (재측위 시에도 갱신되어 transform drift 보정 반영). 마지막 PathStep.position 기준.
-        if let lastStep = steps.last, let p = lastStep.position,
-           let lx = p.x, let ly = p.y, let lz = p.z {
-            let serverDest = simd_float3(Float(lx), Float(ly), Float(lz))
-            destinationARPosition = transformRoutePoint(
-                serverPoint: serverDest,
-                input: input
-            )
-            print("[Arrival] destinationARPosition = \(destinationARPosition!) (threshold=\(arrivalThreshold)m)")
+        // 단, 마지막 step 이 transition (계단/엘리베이터) 인 경우 도착 판정을 일시 정지해야 한다 —
+        // 그렇지 않으면 transition 근접 시 도착 모달이 층 이동 모달과 경합해 어느 한 쪽이 안 뜸.
+        if let lastStep = steps.last {
+            let lastAction = Self.navigationActionKind(steps: steps, at: steps.count - 1)
+            let lastIsTransition = isTransitionStep(lastStep, action: lastAction)
+            if lastIsTransition {
+                destinationARPosition = nil
+                print("[Arrival] destinationARPosition = nil (마지막 step 이 transition — 도착 판정 일시 정지)")
+            } else if let p = lastStep.position,
+                      let lx = p.x, let ly = p.y, let lz = p.z {
+                let serverDest = simd_float3(Float(lx), Float(ly), Float(lz))
+                destinationARPosition = transformRoutePoint(
+                    serverPoint: serverDest,
+                    input: input
+                )
+                print("[Arrival] destinationARPosition = \(destinationARPosition!) (threshold=\(arrivalThreshold)m)")
+            }
         }
 
         if isRelocalizeRefresh {
@@ -1989,8 +2827,19 @@ class ARNavigationLogic {
         }
         // Phase 6: 새 경로 → turn arrow 정리. 다음 1Hz tick 에서 cameraPos 기반으로 재평가.
         delegate?.updateTurnArrow(nil)
-        // Marker 도 동반 정리 — 다음 1Hz tick 에 makeActiveMarkerList 가 새로 발신.
-        delegate?.updateMarkers([])
+        // Marker 는 비우지 않음 — 1Hz tick 간격(최대 1초) 동안 마커가 사라지며 깜빡이는 문제 방지.
+        // 다음 tick 의 makeActiveMarkerList 호출이 자연스럽게 새 목록으로 교체한다.
+        // 추가: 첫 마커 즉시 발신 — 1Hz tick 공백 동안 마커 부재 회피.
+        // ARMarkerController.update 의 sameKindFamily idempotent 처리로 다음 tick 중복 호출 안전.
+        if let frame = arSession?.currentFrame {
+            let cam = simd_float3(
+                frame.camera.transform.columns.3.x,
+                frame.camera.transform.columns.3.y,
+                frame.camera.transform.columns.3.z
+            )
+            let markers = makeActiveMarkerList(cameraPos: cam)
+            delegate?.updateMarkers(markers)
+        }
     }
 
     /// V3 측위 + pathfinding 후 디버깅 데이터 일괄 dump.
@@ -2014,6 +2863,12 @@ class ARNavigationLogic {
             return (s.stepNumber, ar)
         }
 
+        let cameraComparison = Self.makeCameraForwardComparison(
+            matchedARPose: arPose,
+            currentARPose: arSession?.currentFrame?.camera.transform,
+            serverPoseQuat: response.pose.rotationQuaternion
+        )
+
         let snapshot = LocalizeDebugLogger.Snapshot(
             matchedImageIndex: lastMatchedImageIndex,
             matchedImage: lastMatchedImage,
@@ -2024,7 +2879,12 @@ class ARNavigationLogic {
             floorId: response.floorId,
             floorLevel: response.floorLevel,
             steps: rawSteps,
-            transformedSteps: transformed
+            transformedSteps: transformed,
+            arCameraForwardAtCapture: cameraComparison.forwardAtCapture,
+            arCameraPosCurrent: cameraComparison.posCurrent,
+            arCameraForwardCurrent: cameraComparison.forwardCurrent,
+            serverPoseForwardInServerWorld: cameraComparison.serverForwardInServerWorld,
+            captureToCurrentARRotationDeg: cameraComparison.captureToCurrentRotDeg
         )
         LocalizeDebugLogger.dump(snapshot)
     }
@@ -2037,6 +2897,55 @@ class ARNavigationLogic {
     /// 두 4x4 변환행렬을 `alpha` 비율로 보간. translation 은 lerp, rotation 은 slerp 후 재조립.
     /// 주기 V3 재측위에서 localizedPose 와 matchedARPose 를 같은 α 로 blend 해 변환식 정합성 유지.
     /// alpha=0 → prev 그대로, alpha=1 → new 그대로, 그 사이는 중간값.
+    /// dump 비교용 카메라 forward 페어. 모두 같은 시점의 단위 벡터.
+    /// - `forwardAtCapture` / `posCurrent` / `forwardCurrent` : ARKit world frame
+    /// - `serverForwardInServerWorld` : server world frame (서버 q.act((1,0,0)))
+    /// - `captureToCurrentRotDeg` : matchedARPose ↔ currentARPose quaternion 각도차 (°)
+    private struct CameraForwardComparison {
+        let forwardAtCapture: simd_float3?
+        let posCurrent: simd_float3?
+        let forwardCurrent: simd_float3?
+        let serverForwardInServerWorld: simd_float3?
+        let captureToCurrentRotDeg: Float?
+    }
+
+    /// 캡처 시점(matched) AR pose, 응답 도착 시점(current) AR pose, 서버 응답 quat 셋을 받아
+    /// dump 에 들어갈 forward / pos / 회전 비교값을 일괄 계산. 입력 중 nil 인 항목은 결과도 nil.
+    private static func makeCameraForwardComparison(
+        matchedARPose: simd_float4x4?,
+        currentARPose: simd_float4x4?,
+        serverPoseQuat: simd_quatf?
+    ) -> CameraForwardComparison {
+        func cameraForward(_ m: simd_float4x4) -> simd_float3 {
+            let f = m * simd_float4(0, 0, -1, 0)
+            return simd_float3(f.x, f.y, f.z)
+        }
+
+        let fwdAtCapture = matchedARPose.map { cameraForward($0) }
+        let posCurrent: simd_float3? = currentARPose.map {
+            simd_float3($0.columns.3.x, $0.columns.3.y, $0.columns.3.z)
+        }
+        let fwdCurrent = currentARPose.map { cameraForward($0) }
+        let serverFwd = serverPoseQuat.map { $0.act(simd_float3(1, 0, 0)) }
+
+        let captureToCurrentDeg: Float? = {
+            guard let m = matchedARPose, let c = currentARPose else { return nil }
+            let qM = simd_quatf(m)
+            let qC = simd_quatf(c)
+            let diff = qM.inverse * qC
+            let w = max(-1.0, min(1.0, diff.real))
+            return Float(2.0 * acos(abs(w)) * 180.0 / .pi)
+        }()
+
+        return CameraForwardComparison(
+            forwardAtCapture: fwdAtCapture,
+            posCurrent: posCurrent,
+            forwardCurrent: fwdCurrent,
+            serverForwardInServerWorld: serverFwd,
+            captureToCurrentRotDeg: captureToCurrentDeg
+        )
+    }
+
     private static func blendMatrix(prev: simd_float4x4, new: simd_float4x4, alpha: Float) -> simd_float4x4 {
         let a = max(0, min(1, alpha))
         // Translation: 4번째 열의 (x, y, z)
@@ -2059,6 +2968,62 @@ class ARNavigationLogic {
         let w = max(-1.0, min(1.0, diff.real))
         let angleRad = 2.0 * acos(abs(w))
         return Float(angleRad * 180.0 / .pi)
+    }
+
+    /// prev pose 를 newMatchedARPose 시점으로 ARKit motion 만큼 propagate.
+    /// 변환식 (bridgePosePair 와 동일 conjugation):
+    ///   T_AW←SW       = prevMatchedAR · M · T_SC_prev⁻¹
+    ///   ΔT_AR         = targetMatchedAR · prevMatchedAR⁻¹
+    ///   ΔT_SW         = T_AW←SW⁻¹ · ΔT_AR · T_AW←SW
+    ///   T_SC_target   = ΔT_SW · T_SC_prev
+    /// 결과는 "AR drift 가 없다면 새 capture 시점에 서버가 보고했어야 할 pose".
+    /// 주기 reloc 가드 비교 baseline 으로 사용 — stale prev 와 비교하면 사용자 walked
+    /// distance 가 그대로 deltaTranslation 에 섞여 가드가 의미를 잃음. propagated 와 비교해야
+    /// 순수 drift/wrong-match 신호만 측정된다.
+    private static func propagateServerPose(
+        prevPos: simd_float3,
+        prevQuat: simd_quatf,
+        prevMatchedAR: simd_float4x4,
+        targetMatchedAR: simd_float4x4
+    ) -> (pos: simd_float3, quat: simd_quatf) {
+        var T_SC_prev = simd_float4x4(prevQuat)
+        T_SC_prev.columns.3 = simd_float4(prevPos.x, prevPos.y, prevPos.z, 1)
+
+        let T_AW_from_SW = prevMatchedAR
+            * CoordinateTransformer.rtabCameraToARKit
+            * T_SC_prev.inverse
+
+        let deltaAR = targetMatchedAR * prevMatchedAR.inverse
+        let deltaSW = T_AW_from_SW.inverse * deltaAR * T_AW_from_SW
+
+        let T_SC_target = deltaSW * T_SC_prev
+        let pos = simd_float3(T_SC_target.columns.3.x,
+                              T_SC_target.columns.3.y,
+                              T_SC_target.columns.3.z)
+        let R = simd_float3x3(
+            simd_float3(T_SC_target.columns.0.x, T_SC_target.columns.0.y, T_SC_target.columns.0.z),
+            simd_float3(T_SC_target.columns.1.x, T_SC_target.columns.1.y, T_SC_target.columns.1.z),
+            simd_float3(T_SC_target.columns.2.x, T_SC_target.columns.2.y, T_SC_target.columns.2.z)
+        )
+        return (pos, simd_quatf(R))
+    }
+
+    /// (server pose, AR camera pose) 페어로 정의되는 server-world → ARKit-world 변환의 회전 성분만 추출.
+    /// `bridgePosePair` 의 T_AW_from_SW = arCameraPose * M * T_SC.inverse 식과 동일 구조.
+    /// translation 무시, rotation 만 비교 목적이라 upper3x3 만 반환.
+    private static func computeARFromServerRotation(serverQuat: simd_quatf,
+                                                    serverPos: simd_float3,
+                                                    arCameraPose: simd_float4x4) -> simd_float3x3 {
+        var T_SC = simd_float4x4(serverQuat)
+        T_SC.columns.3 = simd_float4(serverPos.x, serverPos.y, serverPos.z, 1)
+        let T_AW_from_SW = arCameraPose
+            * CoordinateTransformer.rtabCameraToARKit
+            * T_SC.inverse
+        return simd_float3x3(
+            simd_float3(T_AW_from_SW.columns.0.x, T_AW_from_SW.columns.0.y, T_AW_from_SW.columns.0.z),
+            simd_float3(T_AW_from_SW.columns.1.x, T_AW_from_SW.columns.1.y, T_AW_from_SW.columns.1.z),
+            simd_float3(T_AW_from_SW.columns.2.x, T_AW_from_SW.columns.2.y, T_AW_from_SW.columns.2.z)
+        )
     }
 
     private static func navigationActionKind(steps: [PathStep], at i: Int) -> NavigationActionKind {
@@ -2111,6 +3076,25 @@ class ARNavigationLogic {
         if absA < 135.0 { return cross > 0 ? .turnLeft : .turnRight }
         return .uturn
     }
+
+    /// step i 에서의 진입→진출 각도 (signed degrees). turn 마커 표시 가드용 raw 값.
+    /// 시그니처는 navigationActionKind 와 같은 좌표 입력. 첫·마지막 step 은 nil.
+    private static func navigationTurnAngleDegrees(steps: [PathStep], at i: Int) -> Double? {
+        guard i > 0, i < steps.count - 1 else { return nil }
+        guard let p = steps[i - 1].position, let c = steps[i].position, let n = steps[i + 1].position,
+              let px = p.x, let py = p.y,
+              let cx = c.x, let cy = c.y,
+              let nx = n.x, let ny = n.y else { return nil }
+        let ix = cx - px, iy = cy - py
+        let ox = nx - cx, oy = ny - cy
+        let cross = ix * oy - iy * ox
+        let dot = ix * ox + iy * oy
+        return atan2(cross, dot) * 180.0 / .pi
+    }
+
+    /// AR Next 마커가 turn 으로 표시할 각도 범위 (절대값, degrees). 90° 근처의 명확한 좌/우회전만 통과.
+    /// 30°·60° 같은 애매한 각도는 마커 미표시 — 사용자 명시 요구.
+    private static let nextTurnMarkerAngleRange: ClosedRange<Double> = 85.0...95.0
 
     /// 5m 이내 turn step 진입 시 AR 공간에 띄울 3D 화살표 vm.
     /// `currentStepIndex` 부터 마지막 step 까지 첫 turn(좌/우/살짝좌/살짝우/유턴) 을 검색,
@@ -2212,6 +3196,15 @@ class ARNavigationLogic {
                         // turn 거리 산출: step i 의 server 좌표 → AR world → cameraPos 와 XZ 거리.
                         // ≤7m 면 곧 회전이므로 즉시 break. >7m 면 PathChevron 에 양보하고 lookahead 계속 진행해
                         // 너머의 stairs/elevator/arrive 까지 발견되도록 한다.
+                        // 각도 가드 — 85~95° 명확한 회전만 turn 마커로 채택. 30°·60° 같은 애매한 회전은 skip.
+                        if let angleDeg = Self.navigationTurnAngleDegrees(steps: lastPathSteps, at: i) {
+                            let absA = abs(angleDeg)
+                            if !Self.nextTurnMarkerAngleRange.contains(absA) {
+                                continue
+                            }
+                        } else {
+                            continue
+                        }
                         guard let p = lastPathSteps[i].position,
                               let sx = p.x, let sy = p.y, let sz = p.z else {
                             // 좌표 결손 시 거리 판단 불가 → 보수적으로 continue (skip).
@@ -2256,7 +3249,8 @@ class ARNavigationLogic {
         let targetInstr = lastPathSteps[nextIdx].instruction ?? ""
         let upper = targetInstr.uppercased()
         // 서버 식별자 ("ST-A1", "EV-A1") 도 stairs/elevator 로 인식. "Start" 충돌 회피 위해 hyphen 포함.
-        let hasStairsKw = upper.contains("STAIRS") || targetInstr.contains("계단") || upper.contains("ST-")
+        // "STAIRCASE" 도 stairs 분류 — detectFloorTransition 의 stairsKeywords 와 정합.
+        let hasStairsKw = upper.contains("STAIRS") || upper.contains("STAIRCASE") || targetInstr.contains("계단") || upper.contains("ST-")
         let hasElevatorKw = upper.contains("ELEVATOR") || targetInstr.contains("엘리베이터") || upper.contains("EV-")
 
         let kind: MarkerKind
@@ -2273,9 +3267,22 @@ class ARNavigationLogic {
         case .turnLeft, .turnSlightLeft:
             // ≤7m 일 때만 화살표 마커 발신. PathChevron 시스템이 원거리 안내 담당이라 distance 강등 폐기.
             if d > 7.0 { return [] }
+            // 각도 가드 — 85~95° 명확한 좌회전만 표시. 30°·60° 같은 애매한 각도는 마커 미표시.
+            if let angleDeg = Self.navigationTurnAngleDegrees(steps: lastPathSteps, at: nextIdx) {
+                let absA = abs(angleDeg)
+                if !Self.nextTurnMarkerAngleRange.contains(absA) { return [] }
+            } else {
+                return []
+            }
             kind = .nextTurn(direction: .left)
         case .turnRight, .turnSlightRight:
             if d > 7.0 { return [] }
+            if let angleDeg = Self.navigationTurnAngleDegrees(steps: lastPathSteps, at: nextIdx) {
+                let absA = abs(angleDeg)
+                if !Self.nextTurnMarkerAngleRange.contains(absA) { return [] }
+            } else {
+                return []
+            }
             kind = .nextTurn(direction: .right)
         case .uturn:
             return []  // hidden
