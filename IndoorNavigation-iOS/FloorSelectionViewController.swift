@@ -82,6 +82,7 @@ class FloorSelectionViewController: UIViewController, UITableViewDataSource, UIT
         tableView.dataSource = self
         tableView.delegate = self
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "FloorCell")
+        tableView.register(UITableViewCell.self, forCellReuseIdentifier: "UnknownCell")
         view.addSubview(tableView)
 
         NSLayoutConstraint.activate([
@@ -135,6 +136,7 @@ class FloorSelectionViewController: UIViewController, UITableViewDataSource, UIT
                     let fetched = (detail.floors ?? []).sorted { $0.level > $1.level }
                     self.floors = fetched
                     self.tableView.isHidden = false
+                    // 빈 배열이어도 Section 1 (모르겠음) 은 유지 → 사용자 진행 가능
                     self.emptyLabel.isHidden = !fetched.isEmpty
                     self.tableView.reloadData()
                 case .failure(let error):
@@ -154,11 +156,15 @@ class FloorSelectionViewController: UIViewController, UITableViewDataSource, UIT
     // MARK: - UITableViewDataSource
 
     func numberOfSections(in tableView: UITableView) -> Int {
-        return 1
+        return 2
     }
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        return floors.count
+        switch section {
+        case 0: return floors.count
+        case 1: return 1
+        default: return 0
+        }
     }
 
     func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
@@ -169,15 +175,27 @@ class FloorSelectionViewController: UIViewController, UITableViewDataSource, UIT
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let cell = tableView.dequeueReusableCell(withIdentifier: "FloorCell", for: indexPath)
-        let floor = floors[indexPath.row]
+        if indexPath.section == 0 {
+            let cell = tableView.dequeueReusableCell(withIdentifier: "FloorCell", for: indexPath)
+            let floor = floors[indexPath.row]
 
-        var config = cell.defaultContentConfiguration()
-        config.text = floorDisplayName(floor)
-        config.image = UIImage(systemName: "building.2")
-        cell.contentConfiguration = config
-        cell.accessoryType = .disclosureIndicator
-        return cell
+            var config = cell.defaultContentConfiguration()
+            config.text = floorDisplayName(floor)
+            config.image = UIImage(systemName: "building.2")
+            cell.contentConfiguration = config
+            cell.accessoryType = .disclosureIndicator
+            return cell
+        } else {
+            let cell = tableView.dequeueReusableCell(withIdentifier: "UnknownCell", for: indexPath)
+
+            var config = cell.defaultContentConfiguration()
+            config.text = "모르겠어요"
+            config.secondaryText = "스캔 결과로 자동 추정"
+            config.image = UIImage(systemName: "questionmark.circle")
+            cell.contentConfiguration = config
+            cell.accessoryType = .disclosureIndicator
+            return cell
+        }
     }
 
     // MARK: - UITableViewDelegate
@@ -185,19 +203,18 @@ class FloorSelectionViewController: UIViewController, UITableViewDataSource, UIT
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
 
-        let floor = floors[indexPath.row]
-        navigateToPOI(currentFloorId: floor.floorId, currentFloorLevel: floor.level)
+        if indexPath.section == 0 {
+            let floor = floors[indexPath.row]
+            navigateToPOI(currentFloorId: floor.floorId)
+        } else {
+            navigateToPOI(currentFloorId: nil)
+        }
     }
 
     // MARK: - Navigation
 
-    private func navigateToPOI(currentFloorId: String?, currentFloorLevel: Int?) {
-        let poiVC = POISelectionViewController(
-            building: building,
-            userCurrentFloorId: currentFloorId,
-            userCurrentFloorLevel: currentFloorLevel,
-            mode: .start
-        )
+    private func navigateToPOI(currentFloorId: String?) {
+        let poiVC = POISelectionViewController(building: building, userCurrentFloorId: currentFloorId)
         navigationController?.pushViewController(poiVC, animated: true)
     }
 

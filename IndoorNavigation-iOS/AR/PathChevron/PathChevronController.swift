@@ -29,8 +29,6 @@ final class PathChevronController {
 
     // MARK: - 상수
 
-    /// chevron 렌더 보정 비활성화. false 면 Y lift, camera skip, reuse tween, pulse, 2개 제한을 끔.
-    private static let renderCorrectionsEnabled = false
     /// chevron 외곽 path (test.html 참조). UIBezierPath 단위는 m 가까운 비율 — extrusionDepth 0.16 와 함께 실측 크기 약 2m × 0.9m × 0.16m.
     private static let chevronExtrusionDepth: CGFloat = 0.16
     /// chevron 노드 scale. 메시 자체만 축소 — 분포 spacing 은 미변경.
@@ -113,7 +111,8 @@ final class PathChevronController {
             return
         }
 
-        // chevron Y 위치 — AR 경로는 항상 바닥 기준 Y에 고정한다.
+        // chevron Y 위치 — 바닥에서 살짝 띄움 (extrusion 두께 절반 + 미세 ε)
+        // scale 적용 시 실제 두께도 축소되므로 chevronScale 반영.
         let chevronY: Float = floorY + Float(Self.chevronExtrusionDepth) * Self.chevronScale / 2 + 0.005
 
         // 새 distribution 산출 — 즉시 적용하지 않고 재사용 가능 여부 판정 후 결정.
@@ -140,8 +139,7 @@ final class PathChevronController {
             while s <= endLimit {
                 let x = a.x + dirX * s
                 let z = a.z + dirZ * s
-                let y = chevronY
-                let pos = simd_float3(x, y, z)
+                let pos = simd_float3(x, chevronY, z)
                 newDistribution.append(DistributionPoint(position: pos, yaw: yaw))
                 s += Self.spacing
             }
@@ -196,7 +194,7 @@ final class PathChevronController {
         // 이전 방식(각 chevron 자기 yaw 로 dot 판정) 은 turn-back segment 에서
         // path 방향이 사용자 진행 방향과 반대인 chevron 까지 "뒤" 로 잘못 분류되어
         // lastBehind 가 마지막 인덱스까지 끌려가 단 1개만 spawn 되는 버그가 있었음.
-        if Self.renderCorrectionsEnabled, let cam = cameraPos, !distribution.isEmpty {
+        if let cam = cameraPos, !distribution.isEmpty {
             var nearestIdx = 0
             var nearestDistSq = Float.greatestFiniteMagnitude
             for (idx, p) in distribution.enumerated() {
@@ -217,7 +215,7 @@ final class PathChevronController {
         // 초기 spawn — 큐 가득 채우기
         spawnUntilFull()
 
-        if Self.renderCorrectionsEnabled, !entries.isEmpty {
+        if !entries.isEmpty {
             startAnimationIfNeeded()
         } else {
             stopAnimationIfIdle()
@@ -227,7 +225,6 @@ final class PathChevronController {
     /// 재사용 가능 여부 판정 — 기존 entries 가 있고, 새 분포 길이가 일치하며,
     /// 각 point XZ 이동량이 모두 chevronReuseMaxDeltaM 이하일 때만 true.
     private func canReuseDistribution(newPoints: [DistributionPoint]) -> Bool {
-        guard Self.renderCorrectionsEnabled else { return false }
         guard !entries.isEmpty else { return false }
         guard distribution.count == newPoints.count else { return false }
         for (old, new) in zip(distribution, newPoints) {
@@ -257,7 +254,7 @@ final class PathChevronController {
             // entries 비었지만 distribution 남았으면 첫 spawn 시도 (예: setRoute 시점 cameraPos nil 케이스 보완)
             if nextSpawnIndex < distribution.count {
                 spawnUntilFull()
-                if Self.renderCorrectionsEnabled, !entries.isEmpty {
+                if !entries.isEmpty {
                     startAnimationIfNeeded()
                 }
             }
@@ -265,7 +262,7 @@ final class PathChevronController {
         }
 
         // 가장 앞 chevron 통과 판정
-        if Self.renderCorrectionsEnabled, let head = entries.first {
+        if let head = entries.first {
             let dx = cameraPos.x - head.position.x
             let dz = cameraPos.z - head.position.z
             let distXZ = sqrt(dx * dx + dz * dz)
@@ -276,7 +273,7 @@ final class PathChevronController {
         }
 
         // 큐 보충
-        if entries.count < visibleEntryLimit {
+        if entries.count < Self.maxVisibleEntries {
             spawnUntilFull()
         }
 
@@ -312,7 +309,7 @@ final class PathChevronController {
     /// entries 가 maxVisibleEntries 까지 채워질 때까지 nextSpawnIndex 부터 노드 인스턴스화 + parent 부착.
     private func spawnUntilFull() {
         guard let parent = parentNode else { return }
-        while entries.count < visibleEntryLimit, nextSpawnIndex < distribution.count {
+        while entries.count < Self.maxVisibleEntries, nextSpawnIndex < distribution.count {
             let p = distribution[nextSpawnIndex]
             let (node, mat) = buildChevronNode(yaw: p.yaw)
             node.position = SCNVector3(p.position.x, p.position.y, p.position.z)
@@ -373,7 +370,6 @@ final class PathChevronController {
     // MARK: - 펄스 애니메이션 (CADisplayLink)
 
     private func startAnimationIfNeeded() {
-        guard Self.renderCorrectionsEnabled else { return }
         guard displayLink == nil else { return }
         animationStartTime = CACurrentMediaTime()
         // displayLink retain cycle 회피 — proxy 를 통한 weak forwarding.
@@ -389,7 +385,6 @@ final class PathChevronController {
     }
 
     fileprivate func tickAnimation() {
-        guard Self.renderCorrectionsEnabled else { return }
         let t = CACurrentMediaTime() - animationStartTime
         let period = Self.pulsePeriod
         let offset = Self.pulseOffset
@@ -407,10 +402,6 @@ final class PathChevronController {
             let opacity = 0.55 + pulse * 0.45
             e.material.transparency = CGFloat(opacity)
         }
-    }
-
-    private var visibleEntryLimit: Int {
-        Self.renderCorrectionsEnabled ? Self.maxVisibleEntries : Int.max
     }
 
     // MARK: - deinit

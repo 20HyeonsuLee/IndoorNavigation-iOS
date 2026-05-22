@@ -26,15 +26,6 @@ private func log(_ tag: String, _ items: Any...) {
     print("[\(tag)] \(body)")
 }
 
-private func prettyJSONBody(_ data: Data) -> String {
-    if let object = try? JSONSerialization.jsonObject(with: data),
-       let prettyData = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
-       let pretty = String(data: prettyData, encoding: .utf8) {
-        return pretty
-    }
-    return String(data: data, encoding: .utf8) ?? "(non-utf8 \(data.count) bytes)"
-}
-
 // MARK: - API 통신 매니저
 
 class NetworkManager {
@@ -129,21 +120,43 @@ class NetworkManager {
         request.timeoutInterval = 30
 
         do {
-            let body = try JSONEncoder().encode(requestDto)
-            request.httpBody = body
+            request.httpBody = try JSONEncoder().encode(requestDto)
             log("REQ", "POST", url.absoluteString)
-            log("REQ", "pathfinding body:\n\(prettyJSONBody(body))")
         } catch {
             completion(.failure(error))
             return
         }
 
-        Self.performJSON(request, rawResponseLogger: { data in
-            log("RES", "pathfinding raw:\n\(prettyJSONBody(data))")
-        }) { (result: Result<PathfindingResponse, Error>) in
+        Self.performJSON(request) { (result: Result<PathfindingResponse, Error>) in
             if case .success(let resp) = result {
                 let transitionCount = resp.floorTransitions?.count ?? 0
                 log("RES", "pathfinding: steps \(resp.steps.count), transitions \(transitionCount), total \(String(format: "%.1f", resp.totalDistance))m")
+            }
+            completion(result)
+        }
+    }
+
+    /// 첫 호출 시 서버 cache build 가 30~60초 걸릴 수 있어 timeout 90s.
+    func featurePointsLookup(buildingId: String,
+                             request requestDto: FeatureLookupRequest,
+                             completion: @escaping (Result<FeatureLookupResponse, Error>) -> Void) {
+        guard let url = URL(string: "\(baseURL)/buildings/\(buildingId)/feature-points/lookup") else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 90
+
+        do {
+            request.httpBody = try JSONEncoder().encode(requestDto)
+            log("REQ", "POST lookup queries=\(requestDto.queries.count)")
+        } catch {
+            completion(.failure(error))
+            return
+        }
+
+        Self.performJSON(request) { (result: Result<FeatureLookupResponse, Error>) in
+            if case .success(let resp) = result {
+                log("RES", "lookup: keyframes \(resp.keyframes.count), \(resp.stats.byteSize / 1024)KB")
             }
             completion(result)
         }
@@ -205,10 +218,10 @@ class NetworkManager {
     // MARK: - SLAM Localize V3
 
     /// `POST /api/slam/v3/localize` — multipart 이미지 업로드.
-    /// 서버 측 visual localization 전체 처리 — 5장 처리에 30초+ 걸려 timeout 90s.
+    /// 서버에서 SuperPoint 추출 + LightGlue 매칭 + PnP 까지 수행 — 5장 처리에 30초+ 걸려 timeout 90s.
     ///
-    /// 신서버 스펙: `building_id` / `map_id` / `floor_id` 는 query parameter, multipart 본문에는 images 만 전송.
-    /// `depths` 파라미터는 호출부 호환성만 유지하고 전송하지 않는다.
+    /// 신서버 스펙: `building_id` / `map_id` / `floor_id` 는 query parameter, multipart 본문에는 images + depths 만.
+    /// `depths` 는 LiDAR sceneDepth FP32 raw bytes (옵셔널 — 서버는 곧 optional 로 변경 예정).
     /// `floorId` 는 신서버에서 uuid 문자열로 전달 (이전엔 floorLevel Int 였음).
     func localizeV3(buildingId: String,
                     images: [UIImage],
@@ -246,10 +259,21 @@ class NetworkManager {
             body.append("\r\n".data(using: .utf8)!)
         }
 
+        // depth 첨부 — LiDAR 미지원 단말이면 nil 이라 첨부 X (서버는 optional 처리 예정).
+        if let depths, !depths.isEmpty {
+            for (index, depthData) in depths.enumerated() {
+                body.append("--\(boundary)\r\n".data(using: .utf8)!)
+                body.append("Content-Disposition: form-data; name=\"depths\"; filename=\"depth\(index).bin\"\r\n".data(using: .utf8)!)
+                body.append("Content-Type: application/octet-stream\r\n\r\n".data(using: .utf8)!)
+                body.append(depthData)
+                body.append("\r\n".data(using: .utf8)!)
+            }
+        }
+
         body.append("--\(boundary)--\r\n".data(using: .utf8)!)
         request.httpBody = body
 
-        log("REQ", "POST localize images=\(images.count) depths=0 floorId=\(floorId ?? "ANY") mapId=\(mapId ?? "ANY") body=\(body.count / 1024)KB")
+        log("REQ", "POST localize images=\(images.count) depths=\(depths?.count ?? 0) floorId=\(floorId ?? "ANY") mapId=\(mapId ?? "ANY") body=\(body.count / 1024)KB")
 
         Self.performJSON(request) { (result: Result<SLAMLocalizeResponse, Error>) in
             if case .success(let resp) = result {
@@ -264,7 +288,6 @@ class NetworkManager {
     /// JSON 응답 디코딩 공통 처리. status guard → V1Error/Validation 디코드 → 본문 디코드.
     private static func performJSON<T: Decodable>(
         _ request: URLRequest,
-        rawResponseLogger: ((Data) -> Void)? = nil,
         completion: @escaping (Result<T, Error>) -> Void
     ) {
         URLSession.shared.dataTask(with: request) { data, response, error in
@@ -283,7 +306,6 @@ class NetworkManager {
                 completion(.failure(httpError(statusCode: statusCode, data: data)))
                 return
             }
-            rawResponseLogger?(data)
             do {
                 let result = try JSONDecoder().decode(T.self, from: data)
                 completion(.success(result))

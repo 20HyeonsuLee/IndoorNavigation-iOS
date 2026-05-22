@@ -137,7 +137,7 @@ struct FloorMapEdge: Codable {
 // MARK: - FloorMap 부속 (destinations / connectors)
 
 /// `FloorMapResponse.destinations[]` — 층 내 도착 가능 노드(POI 등) 메타.
-/// 2D 지도 POI 마커 렌더링에도 사용.
+/// 현재 클라는 미사용이나, JSONDecoder 가 모르는 필드를 무시하지 않도록 옵셔널로 보존.
 struct FloorMapDestination: Codable {
     let id: String?
     let routeNodeId: String?
@@ -310,6 +310,77 @@ struct FloorTransitionResponse: Codable {
     let connectorKey: String?
 }
 
+// MARK: - Feature Points Lookup
+
+struct FeatureLookupRequest: Codable {
+    let queries: [FeatureLookupQuery]
+    let options: FeatureLookupOptions?
+}
+
+struct FeatureLookupQuery: Codable {
+    let floorLevel: Int
+    let x: Double
+    let y: Double
+    let z: Double
+    let viewDirection: [Double]?
+}
+
+struct FeatureLookupOptions: Codable {
+    let radiusM: Double?
+    let maxKeyframesPerQuery: Int?
+    let viewConeDeg: Double?
+    let format: String?
+}
+
+struct FeatureLookupResponse: Codable {
+    let buildingId: String
+    let keyframes: [FeatureLookupKeyframe]
+    let model: FeatureLookupModel?
+    let stats: FeatureLookupStats
+}
+
+struct FeatureLookupKeyframe: Codable {
+    let kfId: String
+    let scanId: String
+    let floorLevel: Int
+    let rtabmapNodeId: Int
+    let pose: [[Double]]
+    let intrinsics: FeatureLookupIntrinsics
+    let matchedQueryIndices: [Int]
+    let distancesM: [Double]
+    let keypointCount: Int
+    let keypoints: String
+    let descriptors: String
+    let world3d: String
+    let globalDescriptor: String
+}
+
+struct FeatureLookupIntrinsics: Codable {
+    let fx: Double
+    let fy: Double
+    let cx: Double
+    let cy: Double
+    let width: Int
+    let height: Int
+}
+
+struct FeatureLookupModel: Codable {
+    let extractor: String?
+    let matcher: String?
+    let descriptorDim: Int?
+    let maxKeypoints: Int?
+    let descriptorDtype: String?
+    let globalDescriptorDim: Int?
+    let globalDescriptorExtractor: String?
+}
+
+struct FeatureLookupStats: Codable {
+    let queryCount: Int
+    let keyframeCount: Int
+    let totalKeypoints: Int
+    let byteSize: Int
+}
+
 // MARK: - FloorCoordinateRoute
 
 struct FloorCoordinateRouteRequest: Codable {
@@ -356,15 +427,6 @@ struct POIResponse: Codable {
     let displayPoint: PoiDisplayPoint?
     let needsReview: Bool
     let llmConfidence: Double?
-}
-
-struct ManualRoutePoint {
-    let poiId: String
-    let name: String
-    let floorId: String
-    let floorLevel: Int?
-    let routeNodeId: String?
-    let coordinate: Coordinate
 }
 
 struct PoiDisplayPoint: Codable {
@@ -457,5 +519,136 @@ extension PathfindingResponse {
                 nodeId: s.nodeId
             )
         }
+    }
+}
+
+// MARK: - Lookup → LocalizationBundle 어댑터
+
+enum LookupAdaptationError: Error, CustomStringConvertible {
+    case adaptationFailed(reason: String)
+
+    var description: String {
+        switch self {
+        case .adaptationFailed(let reason):
+            return "lookup → bundle 변환 실패: \(reason)"
+        }
+    }
+}
+
+extension FeatureLookupResponse {
+
+    /// 서버 lookup 응답 → 클라 측위/추적용 `LocalizationBundle` 변환.
+    /// - Parameters:
+    ///   - scanIdOverride: nil 이면 첫 keyframe.scanId 사용
+    ///   - floorIdOverride: nil 이면 빈 문자열 (lookup 응답에 floorId 없음)
+    ///   - destination: manifest.destination 에 주입
+    func toLocalizationBundle(
+        scanIdOverride: String? = nil,
+        floorIdOverride: String? = nil,
+        destination: String = ""
+    ) throws -> LocalizationBundle {
+        guard let firstKf = keyframes.first else {
+            throw LookupAdaptationError.adaptationFailed(reason: "empty keyframes")
+        }
+
+        // intrinsics 동질성 가드
+        let firstIntr = firstKf.intrinsics
+        for kf in keyframes.dropFirst() {
+            let i = kf.intrinsics
+            if i.fx != firstIntr.fx || i.fy != firstIntr.fy ||
+               i.cx != firstIntr.cx || i.cy != firstIntr.cy ||
+               i.width != firstIntr.width || i.height != firstIntr.height {
+                throw LookupAdaptationError.adaptationFailed(reason: "heterogeneous intrinsics")
+            }
+        }
+
+        let manifest = BundleManifest(
+            version: "lookup-v1",
+            scanId: scanIdOverride ?? firstKf.scanId,
+            floorId: floorIdOverride ?? "",
+            floorLevel: firstKf.floorLevel,
+            destination: destination,
+            intrinsics: BundleIntrinsics(
+                fx: firstIntr.fx,
+                fy: firstIntr.fy,
+                cx: firstIntr.cx,
+                cy: firstIntr.cy,
+                width: firstIntr.width,
+                height: firstIntr.height
+            ),
+            localTransform3x4: [
+                [0, 0, 1, 0],
+                [-1, 0, 0, 0],
+                [0, -1, 0, 0]
+            ],
+            keyframeCount: keyframes.count
+        )
+
+        let bundleKfs: [BundleKeyframe] = try keyframes.enumerated().map { (idx, kf) in
+            let count = kf.keypointCount
+            let keypoints = try Self.decodeKeypointsBase64(kf.keypoints, count: count)
+            let world3d = try Self.decodeWorld3dBase64(kf.world3d, count: count)
+            return BundleKeyframe(
+                index: idx,
+                pose4x4: kf.pose,
+                keypoints: keypoints,
+                descriptorsB64: kf.descriptors,
+                world3d: world3d,
+                globalDescriptorB64: kf.globalDescriptor
+            )
+        }
+
+        return LocalizationBundle(manifest: manifest, keyframes: bundleKfs)
+    }
+
+    /// (N, 2) FP32 little-endian base64 → [[Float]] (N×2).
+    fileprivate static func decodeKeypointsBase64(_ b64: String, count: Int) throws -> [[Float]] {
+        guard let data = Data(base64Encoded: b64) else {
+            throw LookupAdaptationError.adaptationFailed(reason: "keypoints base64 decode failed")
+        }
+        let expected = count * 2 * MemoryLayout<Float32>.size
+        guard data.count == expected else {
+            throw LookupAdaptationError.adaptationFailed(
+                reason: "keypoints size mismatch: got \(data.count) expected \(expected)"
+            )
+        }
+        var result = [[Float]]()
+        result.reserveCapacity(count)
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            let ptr = raw.bindMemory(to: Float32.self)
+            for i in 0..<count {
+                result.append([ptr[i * 2], ptr[i * 2 + 1]])
+            }
+        }
+        return result
+    }
+
+    /// (N, 3) FP32 little-endian base64 → [[Float]?] (N행). NaN 행 → nil.
+    fileprivate static func decodeWorld3dBase64(_ b64: String, count: Int) throws -> [[Float]?] {
+        guard let data = Data(base64Encoded: b64) else {
+            throw LookupAdaptationError.adaptationFailed(reason: "world3d base64 decode failed")
+        }
+        let expected = count * 3 * MemoryLayout<Float32>.size
+        guard data.count == expected else {
+            throw LookupAdaptationError.adaptationFailed(
+                reason: "world3d size mismatch: got \(data.count) expected \(expected)"
+            )
+        }
+        var result = [[Float]?]()
+        result.reserveCapacity(count)
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            let ptr = raw.bindMemory(to: Float32.self)
+            for i in 0..<count {
+                let x = ptr[i * 3]
+                let y = ptr[i * 3 + 1]
+                let z = ptr[i * 3 + 2]
+                if x.isNaN || y.isNaN || z.isNaN {
+                    result.append(nil)
+                } else {
+                    result.append([x, y, z])
+                }
+            }
+        }
+        return result
     }
 }
